@@ -4,7 +4,7 @@ import {
   filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
 } from './core.js';
 
-export const APP_VERSION = '1.2.0';
+export const APP_VERSION = '1.2.1';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -502,7 +502,7 @@ function renderSettings() {
       <div class="bar"><span id="packbar" style="width:${packInfo ? 100 : 0}%"></span></div>
       <div class="btns">
         <label class="btn primary" for="packfile">${packInfo ? '画像パックを取り込み直す' : '画像パックを取り込む'}</label>
-        <input type="file" id="packfile" accept=".pccpack,application/octet-stream" class="sr">
+        <input type="file" id="packfile" class="sr">
         ${packInfo ? '<button class="btn danger" id="packdelete">取り込んだ画像を削除</button>' : ''}
       </div>
       <p class="note">画像パック（.pccpack）は、カード画像 ${fmt(totalImages)} 種類とパック写真を1つにまとめたファイルです。取り込んだ画像はこの端末の中だけに保存され、通信なしで表示できます。iPhoneでは、ホーム画面に追加したアプリの中で取り込んでください（Safariとは保存場所が別です）。</p>
