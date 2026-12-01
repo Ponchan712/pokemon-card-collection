@@ -4,7 +4,7 @@ import {
   filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
 } from './core.js';
 
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.3.1';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
