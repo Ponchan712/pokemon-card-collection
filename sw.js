@@ -2,7 +2,7 @@
 // - アプリ本体（HTML・CSS・JS・カードデータ）：通信できるときは最新を使い（network-first）、できないときは保存済みのコピー
 // - カード画像・パッケージ画像：保存済みならそれを使う（cache-first）。画像キャッシュは版をまたいで残す
 // - 所持データは IndexedDB/localStorage にあり、ここでは扱わない（キャッシュ削除・更新でも消えない）
-const VERSION = 'v1.3.2';
+const VERSION = 'v1.4.0';
 const APP_CACHE = `pcc-app-${VERSION}`;
 const IMAGE_CACHE = 'pcc-images';
 const CORE = [
@@ -47,8 +47,19 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin) return;
   if (url.pathname.includes('/images/')) event.respondWith(cacheFirst(req));
+  else if (ICON_RE.test(url.pathname)) event.respondWith(customIconOr(req, url));
   else event.respondWith(networkFirst(req));
 });
+
+// 利用者がこの端末で設定したホーム画面アイコン（pcc-custom-icons）があれば、そちらを返す
+const ICON_RE = /\/icons\/(icon-192|icon-512|icon-maskable-512|apple-touch-icon|favicon-32)\.png$/;
+const CUSTOM_ICON_CACHE = 'pcc-custom-icons';
+async function customIconOr(req, url) {
+  const name = url.pathname.match(ICON_RE)[1];
+  // caches.open はないときに空のキャッシュを作るので、先に has で確かめる
+  const hit = (await caches.has(CUSTOM_ICON_CACHE)) ? await (await caches.open(CUSTOM_ICON_CACHE)).match(`custom/${name}.png`) : null;
+  return hit ?? networkFirst(req);
+}
 
 async function cacheFirst(req) {
   const cache = await caches.open(IMAGE_CACHE);

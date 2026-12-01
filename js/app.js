@@ -4,7 +4,7 @@ import {
   filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
 } from './core.js';
 
-export const APP_VERSION = '1.3.2';
+export const APP_VERSION = '1.4.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -173,6 +173,143 @@ async function deletePack() {
   setTimeout(() => location.reload(), 500);
 }
 
+// ---------- ホーム画面のアイコン（利用者がこの端末で設定。サーバーには送らない） ----------
+
+const CUSTOM_ICON_CACHE = 'pcc-custom-icons'; // sw.js と同じ名前
+const ICON_SIZES = [['icon-512', 512, 1], ['icon-192', 192, 1], ['apple-touch-icon', 180, 1], ['favicon-32', 32, 1], ['icon-maskable-512', 512, 0.8]];
+let customIcon = null; // { 'apple-touch-icon': dataURL, ... }
+
+const blobToDataURL = (b) => new Promise((r) => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
+
+async function loadCustomIcon() {
+  if (!('caches' in window)) return null;
+  try {
+    if (!(await caches.has(CUSTOM_ICON_CACHE))) return null; // ないときに空のキャッシュを作らない
+    const c = await caches.open(CUSTOM_ICON_CACHE);
+    const out = {};
+    for (const [n] of ICON_SIZES) {
+      const r = await c.match(`custom/${n}.png`);
+      if (!r) return null;
+      out[n] = await blobToDataURL(await r.blob());
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 設定したアイコンを使う。iPhone は「ホーム画面に追加」したときのページの apple-touch-icon を使うので、ここで差し替える。
+ * マニフェストのアイコン（icons/*.png）は sw.js がこの端末のアイコンを返す。
+ */
+async function applyCustomIcon() {
+  customIcon = await loadCustomIcon();
+  if (!customIcon) return;
+  document.querySelector('link[rel="apple-touch-icon"]')?.setAttribute('href', customIcon['apple-touch-icon']);
+  document.querySelector('link[rel="icon"]')?.setAttribute('href', customIcon['favicon-32']);
+}
+
+/** 背景（四隅の平均色）と違う部分を見つけ、その中心で正方形に切り抜く範囲を決める */
+function autoCrop(bmp) {
+  const W = bmp.width, H = bmp.height;
+  const scale = Math.min(1, 400 / Math.max(W, H)); // 計算は縮小して行う
+  const w = Math.max(1, Math.round(W * scale)), h = Math.max(1, Math.round(H * scale));
+  const g = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data;
+  const px = (x, y) => { const i = (y * w + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+  const k = Math.max(1, Math.round(Math.min(w, h) * 0.02));
+  let bg = [0, 0, 0], n = 0;
+  for (const [x0, y0] of [[0, 0], [w - k, 0], [0, h - k], [w - k, h - k]]) for (let y = y0; y < y0 + k; y++) for (let x = x0; x < x0 + k; x++) { const p = px(x, y); bg = bg.map((v, j) => v + p[j]); n++; }
+  bg = bg.map((v) => Math.round(v / n));
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const p = px(x, y);
+    if (Math.abs(p[0] - bg[0]) + Math.abs(p[1] - bg[1]) + Math.abs(p[2] - bg[2]) > 60) { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
+  }
+  if (maxX < 0) { minX = 0; minY = 0; maxX = w - 1; maxY = h - 1; }
+  const side = Math.min(W, H, Math.round((Math.max(maxX - minX + 1, maxY - minY + 1) / scale) * 1.16));
+  const cx = ((minX + maxX) / 2) / scale, cy = ((minY + maxY) / 2) / scale;
+  return { bg, side, cx, cy, W, H };
+}
+
+function cropRect(a, zoom, dx, dy) {
+  const side = Math.min(a.W, a.H, a.side / zoom);
+  const sx = Math.max(0, Math.min(a.W - side, a.cx - side / 2 + dx * a.W));
+  const sy = Math.max(0, Math.min(a.H - side, a.cy - side / 2 + dy * a.H));
+  return { sx, sy, side };
+}
+
+function drawIcon(ctx, bmp, a, r, size, scale) {
+  ctx.fillStyle = `rgb(${a.bg.join(',')})`;
+  ctx.fillRect(0, 0, size, size);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const inner = Math.round(size * scale), off = Math.round((size - inner) / 2);
+  ctx.drawImage(bmp, r.sx, r.sy, r.side, r.side, off, off, inner, inner);
+}
+
+async function pickIcon(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  let bmp;
+  try {
+    if (file.size > 20 * 1024 * 1024) throw new Error('画像が大きすぎます（20MBまで）。');
+    bmp = await createImageBitmap(file);
+  } catch (err) {
+    await confirmDialog({ title: 'この画像は使えません', body: `<p class="warn">${esc(err?.message ?? '画像を読み込めませんでした。')}</p>`, ok: '閉じる', cancel: false });
+    return;
+  }
+  const a = autoCrop(bmp);
+  let zoom = 1, dx = 0, dy = 0;
+  const dlg = document.createElement('dialog');
+  dlg.innerHTML = `<form method="dialog" class="dlg"><h2>アイコンの範囲</h2>
+    <p class="note">元の画像を正方形に切り抜きます（描き直しはしません）。自動で中央に合わせています。</p>
+    <div class="iconedit"><canvas id="iconcanvas" width="180" height="180" aria-label="アイコンのプレビュー"></canvas></div>
+    <label class="slider">拡大 <input type="range" id="iz" min="100" max="300" value="100"></label>
+    <label class="slider">左右 <input type="range" id="ix" min="-50" max="50" value="0"></label>
+    <label class="slider">上下 <input type="range" id="iy" min="-50" max="50" value="0"></label>
+    <div class="btns"><button type="button" class="btn" id="iauto">自動に戻す</button><button class="btn" value="cancel">キャンセル</button><button class="btn primary" value="ok">このアイコンにする</button></div></form>`;
+  document.body.appendChild(dlg);
+  const ctx = dlg.querySelector('#iconcanvas').getContext('2d');
+  const draw = () => drawIcon(ctx, bmp, a, cropRect(a, zoom, dx, dy), 180, 1);
+  const bind = (id, fn) => dlg.querySelector(id).addEventListener('input', (ev) => { fn(Number(ev.target.value)); draw(); });
+  bind('#iz', (v) => { zoom = v / 100; });
+  bind('#ix', (v) => { dx = v / 200; });
+  bind('#iy', (v) => { dy = v / 200; });
+  dlg.querySelector('#iauto').addEventListener('click', () => { zoom = 1; dx = 0; dy = 0; for (const [id, v] of [['#iz', 100], ['#ix', 0], ['#iy', 0]]) dlg.querySelector(id).value = v; draw(); });
+  draw();
+  const ok = await new Promise((resolve) => {
+    dlg.addEventListener('close', () => { resolve(dlg.returnValue === 'ok'); dlg.remove(); }, { once: true });
+    dlg.showModal();
+  });
+  if (!ok) return;
+  const r = cropRect(a, zoom, dx, dy);
+  try {
+    const cache = await caches.open(CUSTOM_ICON_CACHE);
+    for (const [name, size, scale] of ICON_SIZES) {
+      const cv = new OffscreenCanvas(size, size);
+      drawIcon(cv.getContext('2d'), bmp, a, r, size, scale);
+      const blob = await cv.convertToBlob({ type: 'image/png' });
+      await cache.put(`custom/${name}.png`, new Response(blob, { headers: { 'Content-Type': 'image/png' } }));
+    }
+  } catch (err) {
+    await confirmDialog({ title: '保存できませんでした', body: `<p class="warn">${esc(err?.message ?? '')}</p>`, ok: '閉じる', cancel: false });
+    return;
+  }
+  toast('アイコンを設定しました');
+  setTimeout(() => location.reload(), 500);
+}
+
+async function resetIcon() {
+  const ok = await confirmDialog({ title: '標準のアイコンに戻しますか？', body: '<p>この端末で設定したアイコンを削除します。所持チェックと取り込んだ画像はそのままです。</p>', ok: '戻す' });
+  if (!ok) return;
+  await caches.delete(CUSTOM_ICON_CACHE);
+  toast('標準のアイコンに戻しました');
+  setTimeout(() => location.reload(), 500);
+}
+
 // ---------- 起動 ----------
 
 async function boot() {
@@ -194,6 +331,7 @@ async function boot() {
   const saved = await store.load();
   if (saved) state = saved;
   $save.textContent = saved ? '保存済み' : '';
+  await applyCustomIcon();
   window.addEventListener('hashchange', route);
   route();
   registerSW();
@@ -522,6 +660,17 @@ function renderSettings() {
     </section>
     ${packSection}
     <section class="panel">
+      <h2>ホーム画面のアイコン（この端末だけ）</h2>
+      <div class="iconrow"><img id="iconpreview" src="${esc(customIcon?.['apple-touch-icon'] ?? 'icons/apple-touch-icon.png')}" alt="現在のアイコン" width="72" height="72"><p id="iconstate" class="progress-line">${customIcon ? '<span class="ok">✓ 自分で設定したアイコンを使用中</span>' : '標準のアイコンを使用中'}</p></div>
+      <div class="btns">
+        <label class="btn primary" for="iconfile">画像を選んでアイコンにする</label>
+        <input type="file" id="iconfile" accept="image/*" class="sr">
+        ${customIcon ? '<button class="btn" id="iconreset">標準のアイコンに戻す</button>' : ''}
+      </div>
+      <p class="note">選んだ画像はこの端末の中だけに保存され、サーバーには送りません（ほかの人の端末や公開中のアイコンは変わりません）。設定したあとで「ホーム画面に追加」すると、このアイコンになります。</p>
+      <p class="note">すでにホーム画面に追加している場合、アイコンを変えるには、いったんホーム画面から削除して追加し直す必要があります。<b>iPhoneでは、ホーム画面のアプリを削除すると、その中の所持チェックと取り込んだ画像も消えます。</b>先に「バックアップを保存」し、追加し直したあとで復元と画像パックの取り込みをしてください。iPhoneでは、Safariで開いた画面でアイコンを設定してから「ホーム画面に追加」します。</p>
+    </section>
+    <section class="panel">
       <h2>オフライン表示</h2>
       <p id="swstate" class="progress-line">確認中…</p>
       ${hasImages ? `<p id="imgstate" class="progress-line">カード画像：確認中…</p>
@@ -565,6 +714,8 @@ function renderSettings() {
   $main.querySelector('#cacheimgs')?.addEventListener('click', cacheAllImages);
   $main.querySelector('#packfile')?.addEventListener('change', importPack);
   $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
+  $main.querySelector('#iconfile')?.addEventListener('change', pickIcon);
+  $main.querySelector('#iconreset')?.addEventListener('click', resetIcon);
   $main.querySelector('#update').addEventListener('click', doUpdate);
   refreshOfflineState();
 }
