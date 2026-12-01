@@ -4,7 +4,7 @@ import {
   filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
 } from './core.js';
 
-export const APP_VERSION = '1.5.0';
+export const APP_VERSION = '1.5.1';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -124,6 +124,56 @@ async function readPackHeader(file) {
 /** 画像パックに入っているホーム画面アイコン（取り込むと、この端末のアイコンとして自動で設定する） */
 const PACK_ICON_RE = /^icons\/custom\/(icon-512|icon-192|apple-touch-icon|favicon-32|icon-maskable-512)\.png$/;
 
+// ---------- iPhone：Safari とホーム画面のアプリの違い ----------
+
+/** iPhone・iPad（iPadOS は Mac と名乗るので、タッチ対応かどうかでも判定） */
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+/** ホーム画面に追加したアプリとして開いているか */
+const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+
+async function saveIconsFromPack(file, h) {
+  const ic = await caches.open(CUSTOM_ICON_CACHE);
+  for (const f of h.icons) {
+    const start = h.base + f.offset;
+    await ic.put(`custom/${f.name}.png`, new Response(file.slice(start, start + f.size, 'image/png'), { headers: { 'Content-Type': 'image/png' } }));
+  }
+}
+
+/** iPhone の Safari で画像パックを選んだとき：アイコンだけ設定して、ホーム画面に追加する手順を案内する */
+async function iosSafariSetup(file, h) {
+  const owned = totals(catalog, state).owned;
+  const ok = await confirmDialog({
+    title: 'iPhoneのSafariで開いています',
+    body: `<p data-test="iosnote">iPhoneでは、<b>Safariとホーム画面のアプリは保存場所が別</b>です。ここで画像を取り込んでも、ホーム画面のアプリでは表示されません。</p>
+      <p>${h.icons.length ? 'ここでは<b>ホーム画面のアイコンだけ</b>を設定します（すぐに終わります）。' : 'この画像パックにはアイコンが入っていません。'}画像（${h.images.length}枚）は、ホーム画面に追加したアプリの中で1回だけ取り込みます。</p>`,
+    ok: h.icons.length ? 'アイコンを設定する' : '閉じる',
+  });
+  if (!ok) return;
+  if (h.icons.length) {
+    try {
+      await saveIconsFromPack(file, h);
+      await applyCustomIcon();
+    } catch (err) {
+      await confirmDialog({ title: 'アイコンを設定できませんでした', body: `<p class="warn">${esc(err?.message ?? '')}</p>`, ok: '閉じる', cancel: false });
+      return;
+    }
+  }
+  const step = await confirmDialog({
+    title: 'ホーム画面に追加してください',
+    body: `<ol class="steps" data-test="iossteps">
+      ${owned ? `<li><b>先に「バックアップを保存」</b>してください（Safariで付けた所持チェック ${owned} 種類をアプリに移すため）。下のボタンで保存できます。</li>` : ''}
+      <li>画面下の<b>共有ボタン</b>（四角から矢印）→<b>「ホーム画面に追加」</b>。${h.icons.length ? 'アイコンはカビゴンになります。' : ''}</li>
+      <li>ホーム画面の<b>「ポケカコレ」</b>を開き、「保存・設定」→<b>「画像パックを取り込む」</b>で同じファイル（${esc(file.name)}）を選ぶ。</li>
+      ${owned ? '<li>アプリの中で<b>「バックアップから復元」</b>を選び、保存したバックアップを読み込む。</li>' : ''}
+      </ol>
+      <p class="note">すでにホーム画面に追加している場合は、アイコンを変えるために一度削除して追加し直します。削除するとアプリの中の所持チェックと画像も消えるので、先にアプリの中でもバックアップを保存してください。</p>`,
+    ok: owned ? 'バックアップを保存' : 'わかりました',
+    cancel: !!owned,
+  });
+  if (step && owned) doExport();
+  if ($main.querySelector('#iconstate')) renderSettings();
+}
+
 async function importPack(e) {
   const file = e.target.files?.[0];
   e.target.value = '';
@@ -133,6 +183,12 @@ async function importPack(e) {
     h = await readPackHeader(file);
   } catch (err) {
     await confirmDialog({ title: '取り込めません', body: `<p class="warn">${esc(err.message)}</p>`, ok: '閉じる', cancel: false });
+    return;
+  }
+  // iPhone の Safari：ホーム画面のアプリとは保存場所が別なので、ここで画像を取り込んでもアプリでは使えない。
+  // アイコン（ホーム画面に追加するときに Safari のページから決まる）だけを設定し、画像はアプリの中で取り込んでもらう
+  if (isIOS() && !isStandalone()) {
+    await iosSafariSetup(file, h);
     return;
   }
   const mb = (file.size / 1024 / 1024).toFixed(0);
@@ -162,14 +218,8 @@ async function importPack(e) {
         if ($bar?.isConnected) $bar.style.width = `${(done / h.images.length) * 100}%`;
       }
     }
-    if (h.icons.length) {
-      // ホーム画面アイコン：「ホーム画面のアイコン（この端末だけ）」と同じ保存場所に入れる（取り込んだ画像の削除では消えない）
-      const ic = await caches.open(CUSTOM_ICON_CACHE);
-      for (const f of h.icons) {
-        const start = h.base + f.offset;
-        await ic.put(`custom/${f.name}.png`, new Response(file.slice(start, start + f.size, 'image/png'), { headers: { 'Content-Type': 'image/png' } }));
-      }
-    }
+    // ホーム画面アイコン：「ホーム画面のアイコン（この端末だけ）」と同じ保存場所に入れる（取り込んだ画像の削除では消えない）
+    if (h.icons.length) await saveIconsFromPack(file, h);
     const info = { createdAt: h.createdAt, dataVersion: h.dataVersion, count: h.images.length, icons: h.icons.length > 0, bytes: file.size, importedAt: new Date().toISOString() };
     await cache.put(packInfoUrl(), new Response(JSON.stringify(info), { headers: { 'Content-Type': 'application/json' } }));
   } catch (err) {
@@ -378,7 +428,21 @@ function renderHome() {
   $back.classList.add('hidden');
   const t = totals(catalog, state);
   const orphans = orphanIds(catalog, state).length;
-  $main.innerHTML = `
+  // 画像パックがまだのときの案内（iPhone の Safari では、ホーム画面に追加してからアプリの中で取り込む）
+  let guide = '';
+  if (imageMode === 'import' && !packInfo) {
+    guide = isIOS() && !isStandalone()
+      ? `<section class="panel guide" data-test="guide-ios-safari"><h2>iPhoneでの使い方</h2>
+          <ol class="steps"><li>「保存・設定」→「画像パックを選んでアイコンを設定」で画像パックを選ぶと、<b>ホーム画面のアイコンだけ</b>設定します（すぐに終わります）。</li>
+          <li>共有ボタン →「ホーム画面に追加」。</li><li>ホーム画面のアプリを開き、<b>アプリの中で</b>画像パックを取り込みます（1回だけ）。</li></ol>
+          <p class="note">Safariとホーム画面のアプリは保存場所が別のため、画像と所持チェックはアプリの中で使ってください。</p>
+          <div class="btns"><a class="btn primary" href="#/settings">保存・設定へ</a></div></section>`
+      : `<section class="panel guide" data-test="guide-import"><h2>カード画像を表示するには</h2>
+          <p>「保存・設定」→「画像パックを取り込む」で、画像パック（ポケモンカード画像集.pccpack）を1回取り込みます。</p>
+          ${t.owned === 0 && isIOS() ? '<p class="note">Safariで付けた所持チェックは、Safariで保存したバックアップを「バックアップから復元」で読み込むと移せます。</p>' : ''}
+          <div class="btns"><a class="btn primary" href="#/settings">保存・設定へ</a></div></section>`;
+  }
+  $main.innerHTML = `${guide}
     <section class="panel overall" aria-label="全シリーズの集計">
       <div class="note" style="color:#dfe6f5">全シリーズのコンプリート率</div>
       <div class="rate" data-test="total-rate">${pct(t.rate)}<small>%</small></div>
@@ -656,8 +720,9 @@ function renderSettings() {
         ? `<span class="ok">✓ 取り込み済み：${fmt(packInfo.count)} ファイル（約${(packInfo.bytes / 1024 / 1024).toFixed(0)}MB）</span>`
         : '画像はまだ取り込まれていません（カードは番号・名前で表示中）'}</p>
       <div class="bar"><span id="packbar" style="width:${packInfo ? 100 : 0}%"></span></div>
+      ${isIOS() && !isStandalone() ? '<p class="warn" data-test="ios-safari-warn">iPhoneのSafariで開いています。Safariとホーム画面のアプリは保存場所が別なので、ここで画像パックを選ぶと<b>ホーム画面のアイコンだけ</b>を設定します。画像は、ホーム画面に追加したアプリの中で取り込んでください。</p>' : ''}
       <div class="btns">
-        <label class="btn primary" for="packfile">${packInfo ? '画像パックを取り込み直す' : '画像パックを取り込む'}</label>
+        <label class="btn primary" for="packfile">${isIOS() && !isStandalone() ? '画像パックを選んでアイコンを設定' : packInfo ? '画像パックを取り込み直す' : '画像パックを取り込む'}</label>
         <input type="file" id="packfile" class="sr">
         ${packInfo ? '<button class="btn danger" id="packdelete">取り込んだ画像を削除</button>' : ''}
       </div>

@@ -2,7 +2,7 @@
 // - アプリ本体（HTML・CSS・JS・カードデータ）：通信できるときは最新を使い（network-first）、できないときは保存済みのコピー
 // - カード画像・パッケージ画像：保存済みならそれを使う（cache-first）。画像キャッシュは版をまたいで残す
 // - 所持データは IndexedDB/localStorage にあり、ここでは扱わない（キャッシュ削除・更新でも消えない）
-const VERSION = 'v1.5.0';
+const VERSION = 'v1.5.1';
 const APP_CACHE = `pcc-app-${VERSION}`;
 const IMAGE_CACHE = 'pcc-images';
 const CORE = [
