@@ -4,7 +4,7 @@ import {
   filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
 } from './core.js';
 
-export const APP_VERSION = '1.2.1';
+export const APP_VERSION = '1.3.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -438,7 +438,7 @@ function drawViewer(id, full = false) {
       <button type="button" class="btn vtoggle${own ? ' on' : ''}" data-v="toggle" aria-pressed="${own}">${own ? '✓ 所持' : '未所持'}</button>
     </div>
     ${c.official === false
-      ? `<p class="vnote"><b>公式未掲載のカード</b>：${esc(c.note ?? '')}<br>${(c.sources ?? []).map((u) => /^https:\/\//.test(u) ? `<a href="${esc(u.split(' ')[0])}" target="_blank" rel="noopener noreferrer">${esc(new URL(u.split(' ')[0]).hostname)}</a>` : '').join('・')}</p>`
+      ? `<p class="vnote"><b>公式未掲載のカード</b>：${esc(c.note ?? '')}<br>${(c.sources ?? []).map((u) => /^https:\/\//.test(u) ? `<a href="${esc(u.split(' ')[0])}" target="_blank" rel="noopener noreferrer">${esc(new URL(u.split(' ')[0]).hostname)}</a>` : '').join('・')}${c.image && c.imageSource ? `<br>画像の出典：${esc(c.imageSource)}` : ''}</p>`
       : (/^https:\/\/www\.pokemon-card\.com\/card-search\//.test(c.officialUrl ?? '') ? `<p class="vnote"><a href="${esc(c.officialUrl)}" target="_blank" rel="noopener noreferrer">公式サイトのカード詳細を見る</a></p>` : '')}
     <div class="vnav">
       <button type="button" class="btn" data-v="prev" ${viewerIndex <= 0 ? 'disabled' : ''}>‹ 前</button>
