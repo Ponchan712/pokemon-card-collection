@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ポケカコレクション</title>
+<meta name="description" content="ポケモンカードの所持状況をシリーズ別に確認する個人用アプリ（非公式）">
+<meta name="theme-color" content="#1f3a6e">
+<meta name="color-scheme" content="light">
+<meta name="format-detection" content="telephone=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="ポケカコレ">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="topbar" id="topbar">
+  <a class="back hidden" id="back" href="#/" aria-label="ホームへ戻る">‹</a>
+  <div class="brand" id="title">ポケカコレクション</div>
+  <span class="savestate" id="savestate" aria-live="polite"></span>
+</header>
+
+<main id="main" tabindex="-1">
+  <p class="loading">読み込み中…</p>
+</main>
+
+<nav class="tabbar" aria-label="メニュー">
+  <a href="#/" data-tab="home">
+    <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="9.5" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="9.5" rx="1.5"/><path d="M4 17.5h16M4 20.5h10"/></svg></span>
+    <span class="label">コレクション</span>
+  </a>
+  <a href="#/settings" data-tab="settings">
+    <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11M7.5 9.5 12 14l4.5-4.5"/><path d="M4 15.5v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg></span>
+    <span class="label">保存・設定</span>
+  </a>
+</nav>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<dialog id="viewer" class="viewer"></dialog>
+
+<noscript><p class="loading">JavaScriptを有効にしてください。</p></noscript>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

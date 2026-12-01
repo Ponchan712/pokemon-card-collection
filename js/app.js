@@ -1,0 +1,576 @@
+// ポケモンカードコレクション — 画面の処理
+import {
+  Store, emptyState, prepareCatalog, totals, seriesStats, isOwned, toggleOwned, clearOwned,
+  filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
+} from './core.js';
+
+export const APP_VERSION = '1.1.0';
+const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
+
+const $main = document.getElementById('main');
+const $title = document.getElementById('title');
+const $back = document.getElementById('back');
+const $save = document.getElementById('savestate');
+const $viewer = document.getElementById('viewer');
+const $toast = document.getElementById('toast');
+
+const store = new Store();
+let catalog = null;
+let state = emptyState();
+let saveChain = Promise.resolve();
+/** 一覧画面の絞り込み条件（シリーズごとに保持） */
+const filters = {};
+let viewerList = [];
+let viewerIndex = -1;
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const fmt = (n) => Number(n).toLocaleString('ja-JP');
+const pct = (r) => `${r.toFixed(1).replace(/\.0$/, '')}`;
+
+function toast(msg, error = false) {
+  $toast.textContent = msg;
+  $toast.classList.toggle('error', error);
+  $toast.classList.add('show');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => $toast.classList.remove('show'), error ? 4000 : 1800);
+}
+
+// ---------- 保存（変更のたびに自動保存。順番に実行して、古い内容で上書きしない） ----------
+
+function persist() {
+  const snapshot = state;
+  $save.textContent = '保存中…';
+  saveChain = saveChain
+    .then(() => store.save(snapshot))
+    .then(({ state: saved }) => {
+      if (state === snapshot) state = saved;
+      $save.textContent = '保存済み';
+    })
+    .catch((e) => {
+      $save.textContent = '未保存';
+      toast(e.message || '保存できませんでした', true);
+    });
+  return saveChain;
+}
+
+// ---------- 起動 ----------
+
+async function boot() {
+  try {
+    const res = await fetch('data/cards.json', { cache: 'no-cache' });
+    if (!res.ok) throw new Error(`カードデータを読み込めませんでした（${res.status}）`);
+    catalog = prepareCatalog(await res.json());
+  } catch (e) {
+    $main.innerHTML = `<div class="panel"><h2>読み込みエラー</h2><p class="warn">${esc(e.message)}</p><p class="note">所持データは変更していません。</p></div>`;
+    return;
+  }
+  const saved = await store.load();
+  if (saved) state = saved;
+  $save.textContent = saved ? '保存済み' : '';
+  window.addEventListener('hashchange', route);
+  route();
+  registerSW();
+}
+
+function route() {
+  const h = location.hash.replace(/^#/, '') || '/';
+  const m = h.match(/^\/s\/([^/]+)$/);
+  if ($viewer.open) $viewer.close();
+  document.querySelectorAll('.tabbar a').forEach((a) => a.removeAttribute('aria-current'));
+  if (m && catalog.series.some((s) => s.code === decodeURIComponent(m[1]))) {
+    renderList(decodeURIComponent(m[1]));
+    document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
+  } else if (h === '/settings') {
+    renderSettings();
+    document.querySelector('.tabbar a[data-tab="settings"]').setAttribute('aria-current', 'page');
+  } else {
+    renderHome();
+    document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
+  }
+}
+
+// ---------- ホーム ----------
+
+function renderHome() {
+  $title.textContent = 'ポケカコレクション';
+  $back.classList.add('hidden');
+  const t = totals(catalog, state);
+  const orphans = orphanIds(catalog, state).length;
+  $main.innerHTML = `
+    <section class="panel overall" aria-label="全シリーズの集計">
+      <div class="note" style="color:#dfe6f5">全シリーズのコンプリート率</div>
+      <div class="rate" data-test="total-rate">${pct(t.rate)}<small>%</small></div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${t.rate}"><span style="width:${t.rate}%"></span></div>
+      <div class="stats">
+        <div><b data-test="total-owned">${fmt(t.owned)}</b><span>所持種類</span></div>
+        <div><b data-test="total-missing">${fmt(t.missing)}</b><span>未所持種類</span></div>
+        <div><b data-test="total-all">${fmt(t.total)}</b><span>全種類</span></div>
+      </div>
+    </section>
+    <div class="series-list">
+      ${catalog.series.map((s) => {
+        const st = seriesStats(state, s);
+        return `<a class="series" href="#/s/${encodeURIComponent(s.code)}" data-series="${esc(s.code)}">
+          <div class="pkg">${s.package ? `<img src="${esc(s.package)}" alt="${esc(s.name)} パッケージ" loading="lazy" data-pkg="${esc(s.code)}">` : pkgFaceHtml(s)}</div>
+          <div class="info">
+            <span class="code">${esc(s.code)}</span>
+            <div class="name">${esc(s.name)}</div>
+            <div class="nums"><span><b data-test="owned">${st.owned}</b> / <span data-test="total">${st.total}</span> 種類</span><span class="r" data-test="rate">${pct(st.rate)}%</span></div>
+            <div class="bar" role="progressbar" aria-label="${esc(s.name)}の達成率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${st.rate}"><span style="width:${st.rate}%"></span></div>
+            ${st.complete ? '<div class="complete">★ COMPLETE</div>' : `<div class="note">未所持 ${st.missing} 種類</div>`}
+          </div>
+          <span class="chev" aria-hidden="true">›</span>
+        </a>`;
+      }).join('')}
+    </div>
+    ${orphans ? `<p class="note">※ 現在のカード一覧にないカード管理IDの所持記録が ${orphans} 件あります（集計対象外として保持しています）。</p>` : ''}
+  `;
+}
+
+// ---------- カード一覧 ----------
+
+/** カード番号の表示（番号の印刷がないカードは「番号なし」） */
+export const numLabel = (c) => c.numberLabel ?? `${c.number}/${c.numberTotal}`;
+
+/**
+ * カード画像。2枚1組のカード（公式画像は2枚を並べた1枚）は、画像ファイルを加工せず、
+ * 表示範囲だけをそのカードの側（左右・上下）に合わせる。
+ */
+function imgHtml(c, { lazy = true, full = false, alt = '' } = {}) {
+  const attrs = `src="${esc(c.image)}" alt="${esc(alt)}" decoding="async" data-fallback="1"${lazy ? ' loading="lazy"' : ''}`;
+  if (!c.crop || full || !c.imageSize) return `<img ${attrs}>`;
+  const { w, h } = c.imageSize;
+  const horiz = c.crop === 'left' || c.crop === 'right';
+  const ar = horiz ? `${w / 2} / ${h}` : `${w} / ${h / 2}`;
+  return `<span class="crop crop-${c.crop}" style="aspect-ratio:${ar}"><img ${attrs}></span>`;
+}
+
+/** レアリティの区分（代替表示の色分け） */
+function rarityGroup(r) {
+  if (['RR'].includes(r)) return 'rr';
+  if (['AR', 'SR'].includes(r)) return 'ar';
+  if (['SAR', 'UR', 'MUR', 'FUR', 'RGB'].includes(r)) return 'sar';
+  return 'base';
+}
+
+/** 画像がないときの代替表示（カードの形：番号・名前・レアリティ） */
+function faceHtml(c, big = false) {
+  return `<span class="face face-${rarityGroup(c.rarity)}${big ? ' big' : ''}" aria-hidden="${big ? 'false' : 'true'}">
+    ${big ? `<span class="fnum">${esc(numLabel(c))}</span>` : (c.kind ? `<span class="fkind">${esc(c.kind)}</span>` : '')}
+    <span class="fname">${esc(c.name)}</span>
+    ${c.variant ? `<span class="fvar">${esc(c.variant)}</span>` : ''}
+    <span class="frar">${esc(c.rarity === 'なし' ? 'レアリティ表記なし' : c.rarity)}</span>
+    ${c.official === false ? '<span class="fflag">公式未掲載</span>' : ''}
+  </span>`;
+}
+
+/** 画像の読み込みに失敗したら代替表示に切り替える（通信エラー・削除など） */
+/** パッケージ画像がないときの代替表示 */
+function pkgFaceHtml(s) {
+  return `<span class="pkgface pkg-${esc(s.code)}" aria-hidden="true"><span class="pcode">${esc(s.code)}</span><span class="pname">${esc(s.name)}</span></span>`;
+}
+
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement)) return;
+  if (img.dataset.pkg) {
+    const s = catalog?.series.find((x) => x.code === img.dataset.pkg);
+    if (s) img.outerHTML = pkgFaceHtml(s);
+    return;
+  }
+  if (img.dataset.fallback !== '1') return;
+  const id = img.closest('[data-id]')?.dataset.id ?? $viewer.dataset.id;
+  const c = id && catalog?.byId.get(id);
+  if (!c) return;
+  const box = img.closest('.crop') ?? img;
+  const wrap = box.parentElement;
+  box.outerHTML = faceHtml(c, wrap?.classList.contains('vimgwrap'));
+}, true);
+
+function cellHtml(c) {
+  const own = isOwned(state, c.id);
+  const label = `${numLabel(c)} ${c.name}（${c.rarity}）`;
+  return `<div class="cell${own ? ' owned' : ''}${c.official === false ? ' unofficial' : ''}" data-id="${esc(c.id)}">
+    <button type="button" class="zoom" data-act="zoom" aria-label="${esc(label)} を拡大表示">
+      <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}
+        <span class="badge" aria-hidden="true">✓</span></div>
+    </button>
+    <div class="meta"><span>${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
+    <div class="cname" title="${esc(c.name)}">${esc(c.name)}</div>
+    <button type="button" class="check" data-act="toggle" aria-pressed="${own}" aria-label="${esc(label)} の所持">
+      <span class="box" aria-hidden="true">${own ? '✓' : ''}</span><span class="txt">${own ? '所持' : '未所持'}</span>
+    </button>
+  </div>`;
+}
+
+function updateCell(id) {
+  const el = $main.querySelector(`.cell[data-id="${CSS.escape(id)}"]`);
+  if (!el) return;
+  const own = isOwned(state, id);
+  el.classList.toggle('owned', own);
+  const btn = el.querySelector('.check');
+  btn.setAttribute('aria-pressed', String(own));
+  btn.querySelector('.box').textContent = own ? '✓' : '';
+  btn.querySelector('.txt').textContent = own ? '所持' : '未所持';
+}
+
+function updateListHead(series) {
+  const st = seriesStats(state, series);
+  const head = $main.querySelector('.listhead');
+  if (!head) return;
+  head.querySelector('[data-test="owned"]').textContent = st.owned;
+  head.querySelector('[data-test="rate"]').textContent = `${pct(st.rate)}%`;
+  head.querySelector('.bar > span').style.width = `${st.rate}%`;
+  head.querySelector('.bar').setAttribute('aria-valuenow', st.rate);
+}
+
+function renderList(code) {
+  const series = catalog.series.find((s) => s.code === code);
+  const f = (filters[code] ??= { own: 'all', rarity: '', q: '' });
+  $title.textContent = `${series.name}（${series.code}）`;
+  $back.classList.remove('hidden');
+  const st = seriesStats(state, series);
+  const rarities = raritiesOf(series.cards, catalog.rarityOrder ?? []);
+  $main.innerHTML = `
+    <div class="listhead">
+      <span class="count"><span data-test="owned">${st.owned}</span> / ${st.total}<span class="r" data-test="rate">${pct(st.rate)}%</span></span>
+      <div class="bar" role="progressbar" aria-label="達成率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${st.rate}"><span style="width:${st.rate}%"></span></div>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="表示するカード">
+        <button type="button" data-own="all" aria-pressed="${f.own === 'all'}">すべて</button>
+        <button type="button" data-own="owned" aria-pressed="${f.own === 'owned'}">所持済み</button>
+        <button type="button" data-own="missing" aria-pressed="${f.own === 'missing'}">未所持</button>
+      </div>
+      <div class="row2">
+        <select id="rarity" aria-label="レアリティで絞り込み">
+          <option value="">全レアリティ</option>
+          ${rarities.map((r) => `<option value="${esc(r)}"${f.rarity === r ? ' selected' : ''}>${esc(r)}（${series.cards.filter((c) => c.rarity === r).length}）</option>`).join('')}
+        </select>
+        <input id="q" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="カード名・番号で検索" aria-label="カード名・番号で検索" value="${esc(f.q)}">
+      </div>
+    </div>
+    <p class="resultinfo" id="resultinfo"></p>
+    <div class="grid" id="grid"></div>
+  `;
+  const $grid = $main.querySelector('#grid');
+  const $info = $main.querySelector('#resultinfo');
+  const draw = () => {
+    const list = filterCards(series.cards, state, f);
+    viewerList = list.map((c) => c.id);
+    $info.textContent = `${list.length} 種類を表示中（全 ${series.cards.length} 種類）`;
+    $grid.innerHTML = list.length ? list.map(cellHtml).join('') : '<p class="empty">該当するカードはありません</p>';
+  };
+  draw();
+
+  $main.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
+    f.own = b.dataset.own;
+    $main.querySelectorAll('.seg button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    draw();
+  }));
+  $main.querySelector('#rarity').addEventListener('change', (e) => { f.rarity = e.target.value; draw(); });
+  $main.querySelector('#q').addEventListener('input', (e) => { f.q = e.target.value; draw(); });
+
+  $grid.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const id = btn.closest('.cell').dataset.id;
+    if (btn.dataset.act === 'toggle') {
+      doToggle(id, series);
+      // 「所持済み」「未所持」表示中は、切り替えたカードが条件から外れても、誤操作に気づけるようその場に残す
+    } else {
+      openViewer(id);
+    }
+  });
+}
+
+function doToggle(id, series) {
+  state = toggleOwned(state, id);
+  updateCell(id);
+  updateListHead(series);
+  persist();
+}
+
+// ---------- 拡大表示 ----------
+
+function openViewer(id) {
+  viewerIndex = viewerList.indexOf(id);
+  drawViewer(id);
+  if (!$viewer.open) $viewer.showModal();
+}
+
+function drawViewer(id, full = false) {
+  const c = catalog.byId.get(id);
+  const series = catalog.series.find((s) => s.code === c.series);
+  const own = isOwned(state, id);
+  $viewer.innerHTML = `<div class="vbody">
+    <button type="button" class="vclose" data-v="close" aria-label="閉じる">×</button>
+    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
+    ${c.image && c.crop ? `<button type="button" class="btn vpair" data-v="${full ? 'half' : 'full'}">${full ? `このカード（${esc(numLabel(c))}）だけを表示` : '2枚1組の全体を表示'}</button>` : ''}
+    <div class="vinfo">
+      <div class="t"><b>${esc(c.name)}</b><span>${esc(series.code)} ${esc(numLabel(c))}・${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}</span></div>
+      <button type="button" class="btn vtoggle${own ? ' on' : ''}" data-v="toggle" aria-pressed="${own}">${own ? '✓ 所持' : '未所持'}</button>
+    </div>
+    ${c.official === false
+      ? `<p class="vnote"><b>公式未掲載のカード</b>：${esc(c.note ?? '')}<br>${(c.sources ?? []).map((u) => /^https:\/\//.test(u) ? `<a href="${esc(u.split(' ')[0])}" target="_blank" rel="noopener noreferrer">${esc(new URL(u.split(' ')[0]).hostname)}</a>` : '').join('・')}</p>`
+      : (/^https:\/\/www\.pokemon-card\.com\/card-search\//.test(c.officialUrl ?? '') ? `<p class="vnote"><a href="${esc(c.officialUrl)}" target="_blank" rel="noopener noreferrer">公式サイトのカード詳細を見る</a></p>` : '')}
+    <div class="vnav">
+      <button type="button" class="btn" data-v="prev" ${viewerIndex <= 0 ? 'disabled' : ''}>‹ 前</button>
+      <button type="button" class="btn" data-v="next" ${viewerIndex < 0 || viewerIndex >= viewerList.length - 1 ? 'disabled' : ''}>次 ›</button>
+    </div>
+  </div>`;
+  $viewer.dataset.id = id;
+}
+
+$viewer.addEventListener('click', (e) => {
+  if (e.target === $viewer) { $viewer.close(); return; } // 背景タップで閉じる
+  const b = e.target.closest('[data-v]');
+  if (!b) return;
+  const id = $viewer.dataset.id;
+  if (b.dataset.v === 'close') $viewer.close();
+  else if (b.dataset.v === 'full') drawViewer(id, true);
+  else if (b.dataset.v === 'half') drawViewer(id, false);
+  else if (b.dataset.v === 'toggle') {
+    const c = catalog.byId.get(id);
+    doToggle(id, catalog.series.find((s) => s.code === c.series));
+    drawViewer(id);
+  } else if (b.dataset.v === 'prev' && viewerIndex > 0) { viewerIndex--; drawViewer(viewerList[viewerIndex]); }
+  else if (b.dataset.v === 'next' && viewerIndex < viewerList.length - 1) { viewerIndex++; drawViewer(viewerList[viewerIndex]); }
+});
+
+// ---------- 確認ダイアログ ----------
+
+/**
+ * 確認画面。毎回新しい dialog を作る（同じ要素を使い回すと、前の画面の close イベントが遅れて届き、
+ * 次の画面の答えとして扱われることがあるため）。
+ */
+function confirmDialog({ title, body, ok = 'OK', danger = false, cancel = true }) {
+  return new Promise((resolve) => {
+    const dlg = document.createElement('dialog');
+    dlg.innerHTML = `<form method="dialog" class="dlg"><h2>${esc(title)}</h2>${body}
+      <div class="btns">${cancel ? '<button class="btn" value="cancel">キャンセル</button>' : ''}<button class="btn ${danger ? 'danger fill' : 'primary'}" value="ok">${esc(ok)}</button></div></form>`;
+    dlg.addEventListener('close', () => {
+      resolve(dlg.returnValue === 'ok');
+      dlg.remove();
+    }, { once: true });
+    document.body.appendChild(dlg);
+    dlg.showModal();
+  });
+}
+
+// ---------- 保存・設定 ----------
+
+function renderSettings() {
+  $title.textContent = '保存・設定';
+  $back.classList.add('hidden');
+  const t = totals(catalog, state);
+  const imgCount = catalog.series.reduce((n, s) => n + s.cards.filter((c) => c.image).length, 0);
+  const hasImages = imgCount > 0;
+  const unofficial = catalog.series.reduce((n, s) => n + s.cards.filter((c) => c.official === false).length, 0);
+  $main.innerHTML = `
+    <section class="panel">
+      <h2>バックアップ</h2>
+      <p class="note">所持チェックはこの端末のブラウザ内に自動保存されます（端末間の同期はありません）。iPhoneでは、Safariで開いたページとホーム画面のアプリは保存場所が別です。定期的にバックアップを保存してください。</p>
+      <div class="btns">
+        <button class="btn primary" id="export">バックアップを保存（JSON）</button>
+        <label class="btn" for="importfile">バックアップから復元</label>
+        <input type="file" id="importfile" accept="application/json,.json" class="sr">
+      </div>
+    </section>
+    <section class="panel">
+      <h2>オフライン表示</h2>
+      <p id="swstate" class="progress-line">確認中…</p>
+      ${hasImages ? `<p id="imgstate" class="progress-line">カード画像：確認中…</p>
+      <div class="bar"><span id="imgbar" style="width:0%"></span></div>` : ''}
+      <div class="btns">
+        ${hasImages ? '<button class="btn primary" id="cacheimgs">カード画像をオフライン保存</button>' : ''}
+        <button class="btn" id="update">最新版を確認・キャッシュ更新</button>
+      </div>
+      <p class="note">${hasImages ? `画像を保存すると約${esc(catalog.imageTotalMB ?? '?')}MBを使います。` : ''}所持データはキャッシュとは別に保存しているため、キャッシュ更新では消えません。</p>
+    </section>
+    <section class="panel">
+      <h2>カード画像について</h2>
+      ${hasImages
+        ? '<p class="note">カード画像はポケモンカードゲーム公式ホームページのものです。個人で楽しむためだけに使い、公開・配布はしないでください。</p>'
+        : '<p class="note">公式サイトの利用条件（コピー・複製・配布や、他のインターネット上での利用を禁止）に従い、この公開版にはカード画像・パック写真を入れていません。カードは番号・名前・レアリティで表示します。拡大表示の「公式サイトのカード詳細を見る」から、公式サイトで画像を確認できます。</p>'}
+      ${unofficial ? `<p class="note">「公式未掲載」のカード（${unofficial} 種類）は、公式サイトにまだ掲載がなく、複数の情報サイト・販売店の掲載が一致したものです。公式に掲載されたら公式の情報に置き換えます。</p>` : ''}
+    </section>
+    <section class="panel">
+      <h2>所持チェックの全解除</h2>
+      <p class="note">現在 ${fmt(t.owned)} 種類を所持済みにしています。解除の前の状態は端末内に5件まで控えを残します。</p>
+      <div class="btns"><button class="btn danger" id="clear" ${t.owned ? '' : 'disabled'}>すべての所持チェックを解除</button></div>
+    </section>
+    <section class="panel">
+      <h2>このアプリについて</h2>
+      <dl class="kv">
+        <dt>アプリ</dt><dd>Ver.${APP_VERSION}</dd>
+        <dt>カードデータ</dt><dd>${esc(catalog.dataVersion)}（確認日 ${esc(catalog.checkedAt)}）</dd>
+        <dt>カード数</dt><dd>${fmt(t.total)} 種類（画像 ${fmt(imgCount)} 枚）</dd>
+      </dl>
+      <table class="src" style="margin-top:10px">
+        <tr><th>シリーズ</th><th>種類数</th><th>画像</th></tr>
+        ${catalog.series.map((s) => `<tr><td>${esc(s.code)} ${esc(s.name)}</td><td>${s.cards.length}</td><td>${s.cards.filter((c) => c.image).length}</td></tr>`).join('')}
+      </table>
+      <p class="note">カード情報の出典：ポケモンカードゲーム公式ホームページ（${esc(catalog.source)}）ほか。ポケモンカードゲームの著作権は(株)ポケモン・(株)クリーチャーズ・(株)ゲームフリーク・任天堂に帰属します。このアプリは個人が作成した非公式のチェックリストで、権利者とは関係ありません。所持データはこの端末の中だけに保存され、ほかの人や作者には送信されません。</p>
+    </section>
+  `;
+  $main.querySelector('#export').addEventListener('click', doExport);
+  $main.querySelector('#importfile').addEventListener('change', doImport);
+  $main.querySelector('#clear').addEventListener('click', doClear);
+  $main.querySelector('#cacheimgs')?.addEventListener('click', cacheAllImages);
+  $main.querySelector('#update').addEventListener('click', doUpdate);
+  refreshOfflineState();
+}
+
+function allImageUrls() {
+  const urls = [];
+  for (const s of catalog.series) {
+    if (s.package) urls.push(s.package);
+    for (const c of s.cards) if (c.image) urls.push(c.image);
+  }
+  return urls;
+}
+
+async function refreshOfflineState() {
+  const $sw = document.getElementById('swstate');
+  const $img = document.getElementById('imgstate');
+  const $bar = document.getElementById('imgbar');
+  if (!$sw) return;
+  if (!('serviceWorker' in navigator) || !('caches' in window)) {
+    $sw.innerHTML = '<span class="warn">このブラウザではオフライン表示を使えません（HTTPSまたはlocalhostで開いてください）。</span>';
+    if ($img) $img.textContent = '';
+    return;
+  }
+  const reg = await navigator.serviceWorker.getRegistration();
+  const appCache = (await caches.keys()).find((k) => k.startsWith('pcc-app-'));
+  $sw.innerHTML = reg?.active && appCache
+    ? `<span class="ok">✓ アプリ本体：オフライン保存済み</span>（${esc(appCache.replace('pcc-app-', ''))}）`
+    : 'アプリ本体：オフライン保存の準備中（一度再読み込みすると完了します）';
+  if (!$img) return;
+  const urls = allImageUrls();
+  const cache = await caches.open(IMAGE_CACHE);
+  let n = 0;
+  for (const u of urls) if (await cache.match(new URL(u, location.href).href)) n++;
+  const rate = urls.length ? Math.floor((n / urls.length) * 1000) / 10 : 0;
+  $img.innerHTML = n === urls.length ? `<span class="ok">✓ カード画像：すべてオフライン保存済み（${n} / ${urls.length}）</span>` : `カード画像：${n} / ${urls.length} 枚をオフライン保存済み（${rate}%）`;
+  $bar.style.width = `${rate}%`;
+}
+
+async function cacheAllImages(e) {
+  const btn = e.currentTarget;
+  if (!('caches' in window)) return;
+  btn.disabled = true;
+  const urls = allImageUrls();
+  const cache = await caches.open(IMAGE_CACHE);
+  const $img = document.getElementById('imgstate');
+  const $bar = document.getElementById('imgbar');
+  let done = 0, failed = 0;
+  const queue = [...urls];
+  const worker = async () => {
+    while (queue.length) {
+      const u = new URL(queue.shift(), location.href).href;
+      try {
+        if (!(await cache.match(u))) {
+          const res = await fetch(u, { cache: 'no-cache' });
+          if (!res.ok) throw new Error(res.status);
+          await cache.put(u, res);
+        }
+      } catch {
+        failed++;
+      }
+      done++;
+      if ($img.isConnected) {
+        $img.textContent = `カード画像を保存中… ${done} / ${urls.length}`;
+        $bar.style.width = `${(done / urls.length) * 100}%`;
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  btn.disabled = false;
+  toast(failed ? `${failed} 枚を保存できませんでした（通信を確認してください）` : 'カード画像をオフライン保存しました', failed > 0);
+  refreshOfflineState();
+}
+
+async function doUpdate() {
+  if (!navigator.onLine) { toast('オフラインのため確認できません', true); return; }
+  const reg = await navigator.serviceWorker?.getRegistration();
+  if (reg) await reg.update().catch(() => {});
+  // アプリ本体のキャッシュを最新に入れ替える（所持データ・画像キャッシュは消さない）
+  for (const k of await caches.keys()) if (k.startsWith('pcc-app-')) await caches.delete(k);
+  reg?.active?.postMessage({ type: 'recache' });
+  toast('最新版を読み込みます');
+  setTimeout(() => location.reload(), 600);
+}
+
+function doExport() {
+  const json = exportBackup(state, catalog);
+  const blob = new Blob([json], { type: 'application/json' });
+  const a = document.createElement('a');
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+  a.href = URL.createObjectURL(blob);
+  a.download = `pokeca-collection-backup-${stamp}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  toast('バックアップを保存しました');
+}
+
+async function doImport(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  let parsed;
+  try {
+    parsed = parseBackup(await file.text(), catalog);
+  } catch (err) {
+    await confirmDialog({ title: '復元できません', body: `<p class="warn">${esc(err.message)}</p><p class="note">現在の所持データは変更していません。</p>`, ok: '閉じる', cancel: false });
+    return;
+  }
+  const cur = totals(catalog, state);
+  const ok = await confirmDialog({
+    title: 'バックアップから復元しますか？',
+    body: `<p>ファイル：${esc(file.name)}${parsed.exportedAt ? `<br>作成日時：${esc(new Date(parsed.exportedAt).toLocaleString('ja-JP'))}` : ''}</p>
+      <p>所持済み：<b>${parsed.knownCount}</b> 種類${parsed.unknownCount ? `（ほかに現在の一覧にないカード ${parsed.unknownCount} 件。集計対象外として保持）` : ''}</p>
+      <p class="warn">現在の所持チェック（${cur.owned} 種類）は、このバックアップの内容に置き換わります。</p>`,
+    ok: '復元する',
+    danger: true,
+  });
+  if (!ok) return;
+  await store.keepHistory(state, 'restore');
+  state = { ...parsed.state, updatedAt: state.updatedAt };
+  await persist();
+  toast('バックアップから復元しました');
+  renderSettings();
+}
+
+async function doClear() {
+  const t = totals(catalog, state);
+  const ok = await confirmDialog({
+    title: 'すべての所持チェックを解除しますか？',
+    body: `<p>${t.owned} 種類の所持チェックがすべて「未所持」になります。</p><p class="note">先にバックアップを保存しておくことをおすすめします。</p>`,
+    ok: 'すべて解除',
+    danger: true,
+  });
+  if (!ok) return;
+  await store.keepHistory(state, 'clear');
+  state = clearOwned(state, catalog);
+  await persist();
+  toast('所持チェックをすべて解除しました');
+  renderSettings();
+}
+
+// ---------- Service Worker ----------
+
+function registerSW() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('sw.js').then(() => {
+    if (location.hash === '#/settings') setTimeout(refreshOfflineState, 1500);
+  }).catch(() => {});
+}
+
+// テスト用に公開
+window.__pcc = { get state() { return state; }, get catalog() { return catalog; }, saved: () => saveChain };
+
+boot();

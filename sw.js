@@ -1,0 +1,93 @@
+// オフライン対応の Service Worker
+// - アプリ本体（HTML・CSS・JS・カードデータ）：通信できるときは最新を使い（network-first）、できないときは保存済みのコピー
+// - カード画像・パッケージ画像：保存済みならそれを使う（cache-first）。画像キャッシュは版をまたいで残す
+// - 所持データは IndexedDB/localStorage にあり、ここでは扱わない（キャッシュ削除・更新でも消えない）
+const VERSION = 'v1.1.0';
+const APP_CACHE = `pcc-app-${VERSION}`;
+const IMAGE_CACHE = 'pcc-images';
+const CORE = [
+  './',
+  './index.html',
+  './css/style.css',
+  './js/app.js',
+  './js/core.js',
+  './data/cards.json',
+  './manifest.webmanifest',
+  './icons/apple-touch-icon.png',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/icon-maskable-512.png',
+  './icons/favicon-32.png',
+];
+const NETWORK_TIMEOUT_MS = 4000;
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(precache().then(() => self.skipWaiting()));
+});
+
+function precache() {
+  return caches.open(APP_CACHE).then((cache) => cache.addAll(CORE.map((u) => new Request(u, { cache: 'reload' }))));
+}
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('pcc-app-') && k !== APP_CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+// 「最新版を確認・キャッシュ更新」から呼ばれる
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'recache') event.waitUntil(precache());
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  const url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (url.pathname.includes('/images/')) event.respondWith(cacheFirst(req));
+  else event.respondWith(networkFirst(req));
+});
+
+async function cacheFirst(req) {
+  const cache = await caches.open(IMAGE_CACHE);
+  const hit = await cache.match(req, { ignoreSearch: true });
+  if (hit) return hit;
+  try {
+    const res = await fetch(req);
+    if (res.ok && res.type === 'basic') cache.put(stripQuery(req), res.clone()); // 表示した画像は保存しておく
+    return res;
+  } catch {
+    return new Response('', { status: 504, statusText: 'offline' });
+  }
+}
+
+async function networkFirst(req) {
+  const cache = await caches.open(APP_CACHE);
+  try {
+    const res = await withTimeout(fetch(req), NETWORK_TIMEOUT_MS);
+    // 中継サーバーが止まっているとき等の 5xx は「オフライン」とみなして保存済みのコピーを使う
+    if (!res.ok && res.status >= 500) throw new Error(`status ${res.status}`);
+    if (res.ok && res.type === 'basic') cache.put(stripQuery(req), res.clone());
+    return res;
+  } catch {
+    const hit = (await cache.match(stripQuery(req))) ?? (req.mode === 'navigate' ? await cache.match('./index.html') : null);
+    if (hit) return hit;
+    return new Response('オフラインのため表示できません', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  }
+}
+
+function stripQuery(req) {
+  const u = new URL(req.url);
+  if (!u.search) return req;
+  u.search = '';
+  return new Request(u.href);
+}
+
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timeout')), ms);
+    promise.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
