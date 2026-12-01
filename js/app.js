@@ -4,7 +4,7 @@ import {
   filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
 } from './core.js';
 
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.5.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -108,13 +108,21 @@ async function readPackHeader(file) {
   if (h.app !== 'pokemon-card-collection' || h.format !== 1 || !Array.isArray(h.files)) throw new Error('このアプリの画像パックではありません。');
   const known = knownImagePaths();
   const base = 12 + len;
+  const images = [], icons = [];
   for (const f of h.files) {
-    if (typeof f.path !== 'string' || !known.has(f.path) || !/^image\/(jpeg|png|webp)$/.test(f.type) || !(f.size > 0) || base + f.offset + f.size > file.size) {
+    const icon = typeof f.path === 'string' && PACK_ICON_RE.exec(f.path);
+    const okPath = icon ? f.type === 'image/png' : typeof f.path === 'string' && known.has(f.path);
+    if (!okPath || !/^image\/(jpeg|png|webp)$/.test(f.type) || !(f.size > 0) || base + f.offset + f.size > file.size) {
       throw new Error(`画像パックの中身が正しくありません（${String(f.path).slice(0, 40)}）。`);
     }
+    (icon ? icons : images).push(icon ? { ...f, name: icon[1] } : f);
   }
-  return { ...h, base };
+  // ホーム画面アイコンは5種類そろっているときだけ使う
+  if (icons.length && new Set(icons.map((f) => f.name)).size !== ICON_SIZES.length) throw new Error('画像パックのホーム画面アイコンが足りません。');
+  return { ...h, base, images, icons };
 }
+/** 画像パックに入っているホーム画面アイコン（取り込むと、この端末のアイコンとして自動で設定する） */
+const PACK_ICON_RE = /^icons\/custom\/(icon-512|icon-192|apple-touch-icon|favicon-32|icon-maskable-512)\.png$/;
 
 async function importPack(e) {
   const file = e.target.files?.[0];
@@ -131,7 +139,8 @@ async function importPack(e) {
   const ok = await confirmDialog({
     title: '画像パックを取り込みますか？',
     body: `<p class="note">ファイル：<span data-test="packname">${esc(file.name)}</span></p>
-      <p>画像 <b>${h.files.length}</b> 枚（約${mb}MB）をこの端末に保存します。</p>
+      <p>画像 <b>${h.images.length}</b> 枚（約${mb}MB）をこの端末に保存します。</p>
+      ${h.icons.length ? '<p data-test="packicons">ホーム画面のアイコン（5サイズ）も入っています。取り込むと、この端末のアイコンとして自動で設定します。</p>' : ''}
       <p class="note">作成日：${esc(h.createdAt?.slice(0, 10) ?? '?')}／カードデータ：${esc(h.dataVersion ?? '?')}</p>
       <p class="note">画像は公式サイトのものです。この端末で個人的に楽しむためだけに使い、画像パックをほかの人に渡したり、公開したりしないでください。</p>`,
     ok: '取り込む',
@@ -143,24 +152,32 @@ async function importPack(e) {
   const $bar = document.getElementById('packbar');
   let done = 0;
   try {
-    for (const f of h.files) {
+    for (const f of h.images) {
       const start = h.base + f.offset;
       const blob = file.slice(start, start + f.size, f.type);
       await cache.put(new URL(f.path, location.href).href, new Response(blob, { headers: { 'Content-Type': f.type, 'Content-Length': String(f.size) } }));
       done++;
-      if (done % 10 === 0 || done === h.files.length) {
-        if ($st?.isConnected) $st.textContent = `取り込み中… ${done} / ${h.files.length}`;
-        if ($bar?.isConnected) $bar.style.width = `${(done / h.files.length) * 100}%`;
+      if (done % 10 === 0 || done === h.images.length) {
+        if ($st?.isConnected) $st.textContent = `取り込み中… ${done} / ${h.images.length}`;
+        if ($bar?.isConnected) $bar.style.width = `${(done / h.images.length) * 100}%`;
       }
     }
-    const info = { createdAt: h.createdAt, dataVersion: h.dataVersion, count: h.files.length, bytes: file.size, importedAt: new Date().toISOString() };
+    if (h.icons.length) {
+      // ホーム画面アイコン：「ホーム画面のアイコン（この端末だけ）」と同じ保存場所に入れる（取り込んだ画像の削除では消えない）
+      const ic = await caches.open(CUSTOM_ICON_CACHE);
+      for (const f of h.icons) {
+        const start = h.base + f.offset;
+        await ic.put(`custom/${f.name}.png`, new Response(file.slice(start, start + f.size, 'image/png'), { headers: { 'Content-Type': 'image/png' } }));
+      }
+    }
+    const info = { createdAt: h.createdAt, dataVersion: h.dataVersion, count: h.images.length, icons: h.icons.length > 0, bytes: file.size, importedAt: new Date().toISOString() };
     await cache.put(packInfoUrl(), new Response(JSON.stringify(info), { headers: { 'Content-Type': 'application/json' } }));
   } catch (err) {
     const quota = err?.name === 'QuotaExceededError';
-    await confirmDialog({ title: '取り込みを完了できませんでした', body: `<p class="warn">${quota ? '端末の空き容量が足りません。' : esc(err?.message ?? '保存できませんでした')}（${done} / ${h.files.length} 枚まで保存）</p><p class="note">所持データは変更していません。</p>`, ok: '閉じる', cancel: false });
+    await confirmDialog({ title: '取り込みを完了できませんでした', body: `<p class="warn">${quota ? '端末の空き容量が足りません。' : esc(err?.message ?? '保存できませんでした')}（${done} / ${h.images.length} 枚まで保存）</p><p class="note">所持データは変更していません。</p>`, ok: '閉じる', cancel: false });
     return;
   }
-  toast('画像を取り込みました');
+  toast(h.icons.length ? '画像とホーム画面のアイコンを取り込みました' : '画像を取り込みました');
   setTimeout(() => location.reload(), 500);
 }
 
