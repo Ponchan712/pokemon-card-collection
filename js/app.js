@@ -4,7 +4,7 @@ import {
   filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
 } from './core.js';
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -53,6 +53,125 @@ function persist() {
   return saveChain;
 }
 
+// ---------- 画像パック（公開版：画像はこの端末の中だけに保存する） ----------
+
+/** 'local'＝サーバーに画像あり（PCの個人用）／'import'＝画像パックを端末に取り込む（公開版）／'none'＝画像なし */
+let imageMode = 'local';
+let packInfo = null;
+const PACK_MAGIC = 'PCCPACK1';
+const packInfoUrl = () => new URL('images/pack-info.json', location.href).href;
+
+async function readPackInfo() {
+  if (!('caches' in window)) return null;
+  try {
+    const res = await (await caches.open(IMAGE_CACHE)).match(packInfoUrl());
+    return res ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 画像パックがないとき：画像の場所を外して代替表示にする（存在しない画像を読みに行かない） */
+function stripImages() {
+  for (const s of catalog.series) {
+    s.package = null;
+    for (const c of s.cards) c.image = null;
+  }
+}
+
+/** カードデータに載っている画像の場所（取り込んでよいファイルの一覧） */
+function knownImagePaths() {
+  const set = new Map();
+  for (const s of rawImagePaths.series) {
+    if (s.package) set.set(s.package, true);
+    for (const p of s.cards) set.set(p, true);
+  }
+  return set;
+}
+let rawImagePaths = { series: [] };
+
+/**
+ * 画像パック（.pccpack）を読む。形式：'PCCPACK1'（8バイト）＋見出しの長さ（4バイト）＋見出しJSON＋画像データ。
+ * 見出し：{ app, format, createdAt, dataVersion, files: [{ path, type, offset, size }] }（offset は画像データの先頭から）
+ */
+async function readPackHeader(file) {
+  const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  if (new TextDecoder().decode(head.slice(0, 8)) !== PACK_MAGIC) throw new Error('画像パックのファイルではありません（.pccpack を選んでください）。');
+  const len = new DataView(head.buffer).getUint32(8, true);
+  if (len <= 0 || len > 2 * 1024 * 1024) throw new Error('画像パックが壊れています。');
+  let h;
+  try {
+    h = JSON.parse(new TextDecoder().decode(await file.slice(12, 12 + len).arrayBuffer()));
+  } catch {
+    throw new Error('画像パックが壊れています（見出しを読めません）。');
+  }
+  if (h.app !== 'pokemon-card-collection' || h.format !== 1 || !Array.isArray(h.files)) throw new Error('このアプリの画像パックではありません。');
+  const known = knownImagePaths();
+  const base = 12 + len;
+  for (const f of h.files) {
+    if (typeof f.path !== 'string' || !known.has(f.path) || !/^image\/(jpeg|png|webp)$/.test(f.type) || !(f.size > 0) || base + f.offset + f.size > file.size) {
+      throw new Error(`画像パックの中身が正しくありません（${String(f.path).slice(0, 40)}）。`);
+    }
+  }
+  return { ...h, base };
+}
+
+async function importPack(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  let h;
+  try {
+    h = await readPackHeader(file);
+  } catch (err) {
+    await confirmDialog({ title: '取り込めません', body: `<p class="warn">${esc(err.message)}</p>`, ok: '閉じる', cancel: false });
+    return;
+  }
+  const mb = (file.size / 1024 / 1024).toFixed(0);
+  const ok = await confirmDialog({
+    title: '画像パックを取り込みますか？',
+    body: `<p>画像 <b>${h.files.length}</b> 枚（約${mb}MB）をこの端末に保存します。</p>
+      <p class="note">作成日：${esc(h.createdAt?.slice(0, 10) ?? '?')}／カードデータ：${esc(h.dataVersion ?? '?')}</p>
+      <p class="note">画像は公式サイトのものです。この端末で個人的に楽しむためだけに使い、画像パックをほかの人に渡したり、公開したりしないでください。</p>`,
+    ok: '取り込む',
+  });
+  if (!ok) return;
+  try { await navigator.storage?.persist?.(); } catch {}
+  const cache = await caches.open(IMAGE_CACHE);
+  const $st = document.getElementById('packstate');
+  const $bar = document.getElementById('packbar');
+  let done = 0;
+  try {
+    for (const f of h.files) {
+      const start = h.base + f.offset;
+      const blob = file.slice(start, start + f.size, f.type);
+      await cache.put(new URL(f.path, location.href).href, new Response(blob, { headers: { 'Content-Type': f.type, 'Content-Length': String(f.size) } }));
+      done++;
+      if (done % 10 === 0 || done === h.files.length) {
+        if ($st?.isConnected) $st.textContent = `取り込み中… ${done} / ${h.files.length}`;
+        if ($bar?.isConnected) $bar.style.width = `${(done / h.files.length) * 100}%`;
+      }
+    }
+    const info = { createdAt: h.createdAt, dataVersion: h.dataVersion, count: h.files.length, bytes: file.size, importedAt: new Date().toISOString() };
+    await cache.put(packInfoUrl(), new Response(JSON.stringify(info), { headers: { 'Content-Type': 'application/json' } }));
+  } catch (err) {
+    const quota = err?.name === 'QuotaExceededError';
+    await confirmDialog({ title: '取り込みを完了できませんでした', body: `<p class="warn">${quota ? '端末の空き容量が足りません。' : esc(err?.message ?? '保存できませんでした')}（${done} / ${h.files.length} 枚まで保存）</p><p class="note">所持データは変更していません。</p>`, ok: '閉じる', cancel: false });
+    return;
+  }
+  toast('画像を取り込みました');
+  setTimeout(() => location.reload(), 500);
+}
+
+async function deletePack() {
+  const ok = await confirmDialog({ title: '取り込んだ画像を削除しますか？', body: '<p>この端末に保存したカード画像・パック写真を削除します。所持データは消えません。</p>', ok: '削除する', danger: true });
+  if (!ok) return;
+  const cache = await caches.open(IMAGE_CACHE);
+  for (const req of await cache.keys()) if (new URL(req.url).pathname.includes('/images/')) await cache.delete(req);
+  toast('画像を削除しました');
+  setTimeout(() => location.reload(), 500);
+}
+
 // ---------- 起動 ----------
 
 async function boot() {
@@ -60,6 +179,13 @@ async function boot() {
     const res = await fetch('data/cards.json', { cache: 'no-cache' });
     if (!res.ok) throw new Error(`カードデータを読み込めませんでした（${res.status}）`);
     catalog = prepareCatalog(await res.json());
+    imageMode = catalog.imageMode ?? 'local';
+    rawImagePaths = { series: catalog.series.map((s) => ({ package: s.package, cards: s.cards.map((c) => c.image).filter(Boolean) })) };
+    if (imageMode === 'import') {
+      // 公開版：画像は配信しない。この端末に画像パックを取り込んだときだけ、端末内の画像を表示する
+      packInfo = await readPackInfo();
+      if (!packInfo) stripImages();
+    }
   } catch (e) {
     $main.innerHTML = `<div class="panel"><h2>読み込みエラー</h2><p class="warn">${esc(e.message)}</p><p class="note">所持データは変更していません。</p></div>`;
     return;
@@ -365,7 +491,23 @@ function renderSettings() {
   $back.classList.add('hidden');
   const t = totals(catalog, state);
   const imgCount = catalog.series.reduce((n, s) => n + s.cards.filter((c) => c.image).length, 0);
-  const hasImages = imgCount > 0;
+  const hasImages = imgCount > 0 && imageMode === 'local';
+  const totalImages = rawImagePaths.series.reduce((n, s) => n + s.cards.length, 0);
+  const packSection = imageMode !== 'import' ? '' : `
+    <section class="panel">
+      <h2>カード画像（この端末に取り込み）</h2>
+      <p id="packstate" class="progress-line">${packInfo
+        ? `<span class="ok">✓ 取り込み済み：${fmt(packInfo.count)} ファイル（約${(packInfo.bytes / 1024 / 1024).toFixed(0)}MB）</span>`
+        : '画像はまだ取り込まれていません（カードは番号・名前で表示中）'}</p>
+      <div class="bar"><span id="packbar" style="width:${packInfo ? 100 : 0}%"></span></div>
+      <div class="btns">
+        <label class="btn primary" for="packfile">${packInfo ? '画像パックを取り込み直す' : '画像パックを取り込む'}</label>
+        <input type="file" id="packfile" accept=".pccpack,application/octet-stream" class="sr">
+        ${packInfo ? '<button class="btn danger" id="packdelete">取り込んだ画像を削除</button>' : ''}
+      </div>
+      <p class="note">画像パック（.pccpack）は、カード画像 ${fmt(totalImages)} 種類とパック写真を1つにまとめたファイルです。取り込んだ画像はこの端末の中だけに保存され、通信なしで表示できます。iPhoneでは、ホーム画面に追加したアプリの中で取り込んでください（Safariとは保存場所が別です）。</p>
+      <p class="note">画像は公式サイトのものです。この端末で個人的に楽しむためだけに使い、画像パックをほかの人に渡したり、公開したりしないでください。</p>
+    </section>`;
   const unofficial = catalog.series.reduce((n, s) => n + s.cards.filter((c) => c.official === false).length, 0);
   $main.innerHTML = `
     <section class="panel">
@@ -377,6 +519,7 @@ function renderSettings() {
         <input type="file" id="importfile" accept="application/json,.json" class="sr">
       </div>
     </section>
+    ${packSection}
     <section class="panel">
       <h2>オフライン表示</h2>
       <p id="swstate" class="progress-line">確認中…</p>
@@ -390,9 +533,10 @@ function renderSettings() {
     </section>
     <section class="panel">
       <h2>カード画像について</h2>
-      ${hasImages
+      ${imageMode === 'local'
         ? '<p class="note">カード画像はポケモンカードゲーム公式ホームページのものです。個人で楽しむためだけに使い、公開・配布はしないでください。</p>'
-        : '<p class="note">公式サイトの利用条件（コピー・複製・配布や、他のインターネット上での利用を禁止）に従い、この公開版にはカード画像・パック写真を入れていません。カードは番号・名前・レアリティで表示します。拡大表示の「公式サイトのカード詳細を見る」から、公式サイトで画像を確認できます。</p>'}
+        : '<p class="note">公式サイトの利用条件（コピー・複製・配布や、他のインターネット上での利用を禁止）に従い、このWebサイトからは画像を配信していません。画像パックを取り込んだ端末では、端末の中の画像で表示します。取り込んでいない端末では、番号・名前・レアリティで表示し、拡大表示の「公式サイトのカード詳細を見る」から公式サイトで画像を確認できます。</p>'}
+      ${catalog.series.some((s) => s.cards.some((c) => c.official === false)) ? '<p class="note">「公式未掲載」のカードは公式の画像がないため、画像パックにも含まれていません。</p>' : ''}
       ${unofficial ? `<p class="note">「公式未掲載」のカード（${unofficial} 種類）は、公式サイトにまだ掲載がなく、複数の情報サイト・販売店の掲載が一致したものです。公式に掲載されたら公式の情報に置き換えます。</p>` : ''}
     </section>
     <section class="panel">
@@ -418,6 +562,8 @@ function renderSettings() {
   $main.querySelector('#importfile').addEventListener('change', doImport);
   $main.querySelector('#clear').addEventListener('click', doClear);
   $main.querySelector('#cacheimgs')?.addEventListener('click', cacheAllImages);
+  $main.querySelector('#packfile')?.addEventListener('change', importPack);
+  $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
   $main.querySelector('#update').addEventListener('click', doUpdate);
   refreshOfflineState();
 }
