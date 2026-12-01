@@ -4,7 +4,7 @@ import {
   filterCards, raritiesOf, exportBackup, parseBackup, orphanIds,
 } from './core.js';
 
-export const APP_VERSION = '1.3.1';
+export const APP_VERSION = '1.3.2';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -130,7 +130,8 @@ async function importPack(e) {
   const mb = (file.size / 1024 / 1024).toFixed(0);
   const ok = await confirmDialog({
     title: '画像パックを取り込みますか？',
-    body: `<p>画像 <b>${h.files.length}</b> 枚（約${mb}MB）をこの端末に保存します。</p>
+    body: `<p class="note">ファイル：<span data-test="packname">${esc(file.name)}</span></p>
+      <p>画像 <b>${h.files.length}</b> 枚（約${mb}MB）をこの端末に保存します。</p>
       <p class="note">作成日：${esc(h.createdAt?.slice(0, 10) ?? '?')}／カードデータ：${esc(h.dataVersion ?? '?')}</p>
       <p class="note">画像は公式サイトのものです。この端末で個人的に楽しむためだけに使い、画像パックをほかの人に渡したり、公開したりしないでください。</p>`,
     ok: '取り込む',
