@@ -166,7 +166,7 @@ async function iosSafariSetup(file, h) {
     body: `<ol class="steps" data-test="iossteps">
       ${owned ? `<li><b>先に「バックアップを保存」</b>してください（Safariで付けた所持チェック ${owned} 種類をアプリに移すため）。下のボタンで保存できます。</li>` : ''}
       <li>画面下の<b>共有ボタン</b>（四角から矢印）→<b>「ホーム画面に追加」</b>。${h.icons.length ? 'アイコンはカビゴンになります。' : ''}</li>
-      <li>ホーム画面の<b>「ポケカコレ」</b>を開き、「保存・設定」→<b>「画像パックを取り込む」</b>で同じファイル（${esc(file.name)}）を選ぶ。</li>
+      <li>ホーム画面の<b>「ポケカコレ」</b>を開き、「保存・設定」→<b>「画像をまとめて取り込む」</b>で同じファイル（${esc(file.name)}）を選ぶ。</li>
       ${owned ? '<li>アプリの中で<b>「バックアップから復元」</b>を選び、保存したバックアップを読み込む。</li>' : ''}
       </ol>
       <p class="note">すでにホーム画面に追加している場合は、アイコンを変えるために一度削除して追加し直します。削除するとアプリの中の所持チェックと画像も消えるので、先にアプリの中でもバックアップを保存してください。</p>`,
@@ -174,7 +174,7 @@ async function iosSafariSetup(file, h) {
     cancel: !!owned,
   });
   if (step && owned) doExport();
-  if ($main.querySelector('#iconstate')) renderSettings();
+  if ($main.querySelector('#packfile')) renderSettings();
 }
 
 async function importPack(e) {
@@ -279,107 +279,6 @@ async function applyCustomIcon() {
   document.querySelector('link[rel="icon"]')?.setAttribute('href', customIcon['favicon-32']);
 }
 
-/** 背景（四隅の平均色）と違う部分を見つけ、その中心で正方形に切り抜く範囲を決める */
-function autoCrop(bmp) {
-  const W = bmp.width, H = bmp.height;
-  const scale = Math.min(1, 400 / Math.max(W, H)); // 計算は縮小して行う
-  const w = Math.max(1, Math.round(W * scale)), h = Math.max(1, Math.round(H * scale));
-  const g = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true });
-  g.drawImage(bmp, 0, 0, w, h);
-  const d = g.getImageData(0, 0, w, h).data;
-  const px = (x, y) => { const i = (y * w + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
-  const k = Math.max(1, Math.round(Math.min(w, h) * 0.02));
-  let bg = [0, 0, 0], n = 0;
-  for (const [x0, y0] of [[0, 0], [w - k, 0], [0, h - k], [w - k, h - k]]) for (let y = y0; y < y0 + k; y++) for (let x = x0; x < x0 + k; x++) { const p = px(x, y); bg = bg.map((v, j) => v + p[j]); n++; }
-  bg = bg.map((v) => Math.round(v / n));
-  let minX = w, minY = h, maxX = -1, maxY = -1;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const p = px(x, y);
-    if (Math.abs(p[0] - bg[0]) + Math.abs(p[1] - bg[1]) + Math.abs(p[2] - bg[2]) > 60) { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
-  }
-  if (maxX < 0) { minX = 0; minY = 0; maxX = w - 1; maxY = h - 1; }
-  const side = Math.min(W, H, Math.round((Math.max(maxX - minX + 1, maxY - minY + 1) / scale) * 1.16));
-  const cx = ((minX + maxX) / 2) / scale, cy = ((minY + maxY) / 2) / scale;
-  return { bg, side, cx, cy, W, H };
-}
-
-function cropRect(a, zoom, dx, dy) {
-  const side = Math.min(a.W, a.H, a.side / zoom);
-  const sx = Math.max(0, Math.min(a.W - side, a.cx - side / 2 + dx * a.W));
-  const sy = Math.max(0, Math.min(a.H - side, a.cy - side / 2 + dy * a.H));
-  return { sx, sy, side };
-}
-
-function drawIcon(ctx, bmp, a, r, size, scale) {
-  ctx.fillStyle = `rgb(${a.bg.join(',')})`;
-  ctx.fillRect(0, 0, size, size);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  const inner = Math.round(size * scale), off = Math.round((size - inner) / 2);
-  ctx.drawImage(bmp, r.sx, r.sy, r.side, r.side, off, off, inner, inner);
-}
-
-async function pickIcon(e) {
-  const file = e.target.files?.[0];
-  e.target.value = '';
-  if (!file) return;
-  let bmp;
-  try {
-    if (file.size > 20 * 1024 * 1024) throw new Error('画像が大きすぎます（20MBまで）。');
-    bmp = await createImageBitmap(file);
-  } catch (err) {
-    await confirmDialog({ title: 'この画像は使えません', body: `<p class="warn">${esc(err?.message ?? '画像を読み込めませんでした。')}</p>`, ok: '閉じる', cancel: false });
-    return;
-  }
-  const a = autoCrop(bmp);
-  let zoom = 1, dx = 0, dy = 0;
-  const dlg = document.createElement('dialog');
-  dlg.innerHTML = `<form method="dialog" class="dlg"><h2>アイコンの範囲</h2>
-    <p class="note">元の画像を正方形に切り抜きます（描き直しはしません）。自動で中央に合わせています。</p>
-    <div class="iconedit"><canvas id="iconcanvas" width="180" height="180" aria-label="アイコンのプレビュー"></canvas></div>
-    <label class="slider">拡大 <input type="range" id="iz" min="100" max="300" value="100"></label>
-    <label class="slider">左右 <input type="range" id="ix" min="-50" max="50" value="0"></label>
-    <label class="slider">上下 <input type="range" id="iy" min="-50" max="50" value="0"></label>
-    <div class="btns"><button type="button" class="btn" id="iauto">自動に戻す</button><button class="btn" value="cancel">キャンセル</button><button class="btn primary" value="ok">このアイコンにする</button></div></form>`;
-  document.body.appendChild(dlg);
-  const ctx = dlg.querySelector('#iconcanvas').getContext('2d');
-  const draw = () => drawIcon(ctx, bmp, a, cropRect(a, zoom, dx, dy), 180, 1);
-  const bind = (id, fn) => dlg.querySelector(id).addEventListener('input', (ev) => { fn(Number(ev.target.value)); draw(); });
-  bind('#iz', (v) => { zoom = v / 100; });
-  bind('#ix', (v) => { dx = v / 200; });
-  bind('#iy', (v) => { dy = v / 200; });
-  dlg.querySelector('#iauto').addEventListener('click', () => { zoom = 1; dx = 0; dy = 0; for (const [id, v] of [['#iz', 100], ['#ix', 0], ['#iy', 0]]) dlg.querySelector(id).value = v; draw(); });
-  draw();
-  const ok = await new Promise((resolve) => {
-    dlg.addEventListener('close', () => { resolve(dlg.returnValue === 'ok'); dlg.remove(); }, { once: true });
-    dlg.showModal();
-  });
-  if (!ok) return;
-  const r = cropRect(a, zoom, dx, dy);
-  try {
-    const cache = await caches.open(CUSTOM_ICON_CACHE);
-    for (const [name, size, scale] of ICON_SIZES) {
-      const cv = new OffscreenCanvas(size, size);
-      drawIcon(cv.getContext('2d'), bmp, a, r, size, scale);
-      const blob = await cv.convertToBlob({ type: 'image/png' });
-      await cache.put(`custom/${name}.png`, new Response(blob, { headers: { 'Content-Type': 'image/png' } }));
-    }
-  } catch (err) {
-    await confirmDialog({ title: '保存できませんでした', body: `<p class="warn">${esc(err?.message ?? '')}</p>`, ok: '閉じる', cancel: false });
-    return;
-  }
-  toast('アイコンを設定しました');
-  setTimeout(() => location.reload(), 500);
-}
-
-async function resetIcon() {
-  const ok = await confirmDialog({ title: '標準のアイコンに戻しますか？', body: '<p>この端末で設定したアイコンを削除します。所持チェックと取り込んだ画像はそのままです。</p>', ok: '戻す' });
-  if (!ok) return;
-  await caches.delete(CUSTOM_ICON_CACHE);
-  toast('標準のアイコンに戻しました');
-  setTimeout(() => location.reload(), 500);
-}
-
 // ---------- 起動 ----------
 
 async function boot() {
@@ -446,12 +345,12 @@ function renderHome() {
   if (imageMode === 'import' && !packInfo) {
     guide = isIOS() && !isStandalone()
       ? `<section class="panel guide" data-test="guide-ios-safari"><h2>iPhoneでの使い方</h2>
-          <ol class="steps"><li>「保存・設定」→「画像パックを選んでアイコンを設定」で画像パックを選ぶと、<b>ホーム画面のアイコンだけ</b>設定します（すぐに終わります）。</li>
-          <li>共有ボタン →「ホーム画面に追加」。</li><li>ホーム画面のアプリを開き、<b>アプリの中で</b>画像パックを取り込みます（1回だけ）。</li></ol>
+          <ol class="steps"><li>「保存・設定」→「画像をまとめて取り込む」で画像パックを選ぶと、Safariでは<b>ホーム画面のアイコンだけ</b>を設定します（すぐに終わります）。</li>
+          <li>共有ボタン →「ホーム画面に追加」。</li><li>ホーム画面のアプリを開き、<b>アプリの中で</b>もう一度「画像をまとめて取り込む」を選びます（画像はここで1回だけ取り込みます）。</li></ol>
           <p class="note">Safariとホーム画面のアプリは保存場所が別のため、画像と所持チェックはアプリの中で使ってください。</p>
           <div class="btns"><a class="btn primary" href="#/settings">保存・設定へ</a></div></section>`
       : `<section class="panel guide" data-test="guide-import"><h2>カード画像を表示するには</h2>
-          <p>「保存・設定」→「画像パックを取り込む」で、画像パック（ポケモンカード画像集.pccpack）を1回取り込みます。</p>
+          <p>「保存・設定」→<b>「画像をまとめて取り込む」</b>で「ポケモンカード画像集.pccpack」を選ぶと、カード画像・パック写真・ホーム画面のアイコンをまとめて取り込みます（1回だけ）。</p>
           ${t.owned === 0 && isIOS() ? '<p class="note">Safariで付けた所持チェックは、Safariで保存したバックアップを「バックアップから復元」で読み込むと移せます。</p>' : ''}
           <div class="btns"><a class="btn primary" href="#/settings">保存・設定へ</a></div></section>`;
   }
@@ -825,25 +724,39 @@ function renderSettings() {
   const t = totals(catalog, state);
   const imgCount = catalog.series.reduce((n, s) => n + s.cards.filter((c) => c.image).length, 0);
   const hasImages = imgCount > 0 && imageMode === 'local';
-  const totalImages = rawImagePaths.series.reduce((n, s) => n + s.cards.length, 0);
+  // 画像の取り込み：カード画像・パック写真・ホーム画面のアイコンは同じ画像パックに入っているので、取り込み場所は1か所だけ
+  const cardTypes = catalog.series.reduce((n, s) => n + s.cards.length, 0);
+  const cardsShown = packInfo ? imgCount : 0;
+  const pkgTotal = rawImagePaths.series.filter((s) => s.package).length;
+  const pkgShown = packInfo ? catalog.series.filter((s) => s.package).length : 0;
+  const iosSafari = isIOS() && !isStandalone();
+  const mark = (ok) => (ok ? '<span class="ok">✓</span>' : '<span class="pend">－</span>');
   const packSection = imageMode !== 'import' ? '' : `
-    <section class="panel">
-      <h2>カード画像（この端末に取り込み）</h2>
+    <section class="panel" data-test="imports">
+      <h2>画像の取り込み</h2>
+      <p>画像パック「<b>ポケモンカード画像集.pccpack</b>」を選ぶだけで、カード画像・パック写真・ホーム画面のアイコンを<b>まとめて</b>取り込みます。</p>
+      ${iosSafari ? '<p class="warn" data-test="ios-safari-warn">iPhoneのSafariで開いています。Safariとホーム画面のアプリは保存場所が別なので、ここでは<b>ホーム画面のアイコンだけ</b>を設定します。画像は「ホーム画面に追加」したアプリの中で、同じボタンから取り込んでください。</p>' : ''}
+      <div class="btns"><label class="btn primary wide" for="packfile" data-test="packbtn">画像をまとめて取り込む</label>
+        <input type="file" id="packfile" class="sr"></div>
       <p id="packstate" class="progress-line">${packInfo
         ? `<span class="ok">✓ 取り込み済み：${fmt(packInfo.count)} ファイル（約${(packInfo.bytes / 1024 / 1024).toFixed(0)}MB）</span>`
         : '画像はまだ取り込まれていません（カードは番号・名前で表示中）'}</p>
       <div class="bar"><span id="packbar" style="width:${packInfo ? 100 : 0}%"></span></div>
-      ${isIOS() && !isStandalone() ? '<p class="warn" data-test="ios-safari-warn">iPhoneのSafariで開いています。Safariとホーム画面のアプリは保存場所が別なので、ここで画像パックを選ぶと<b>ホーム画面のアイコンだけ</b>を設定します。画像は、ホーム画面に追加したアプリの中で取り込んでください。</p>' : ''}
-      <div class="btns">
-        <label class="btn primary" for="packfile">${isIOS() && !isStandalone() ? '画像パックを選んでアイコンを設定' : packInfo ? '画像パックを取り込み直す' : '画像パックを取り込む'}</label>
-        <input type="file" id="packfile" class="sr">
-        ${packInfo ? '<button class="btn danger" id="packdelete">取り込んだ画像を削除</button>' : ''}
-      </div>
-      <p class="note">画像パック（.pccpack）は、カード画像 ${fmt(totalImages)} 種類とパック写真を1つにまとめたファイルです。取り込んだ画像はこの端末の中だけに保存され、通信なしで表示できます。iPhoneでは、ホーム画面に追加したアプリの中で取り込んでください（Safariとは保存場所が別です）。</p>
-      <p class="note">画像は公式サイトのものです。この端末で個人的に楽しむためだけに使い、画像パックをほかの人に渡したり、公開したりしないでください。</p>
+      <ul class="pkstat" data-test="pkstat">
+        <li data-k="cards">${mark(cardsShown === cardTypes)}カード画像<b>${fmt(cardsShown)} / ${fmt(cardTypes)} 種類</b></li>
+        <li data-k="pkg">${mark(pkgShown === pkgTotal && pkgTotal > 0)}パック写真<b>${pkgShown} / ${pkgTotal} 枚</b></li>
+        <li data-k="icon">${mark(!!customIcon)}ホーム画面のアイコン<b>${customIcon ? '5サイズ 設定済み' : '標準のアイコン'}</b><img src="${esc(customIcon?.['apple-touch-icon'] ?? 'icons/apple-touch-icon.png')}" alt="" width="32" height="32"></li>
+      </ul>
+      <details class="more"><summary>くわしい説明</summary>
+        <p class="note">取り込んだ画像はこの端末の中だけに保存され、通信なしで表示できます。もう一度取り込んでも、所持データは変わりません。</p>
+        <p class="note">ホーム画面のアイコンは「ホーム画面に追加」したときに決まります。すでに追加している場合は、いったん削除して追加し直すと変わります。<b>iPhoneでは、ホーム画面のアプリを削除するとその中の所持データと画像も消える</b>ので、先に「バックアップを保存」してください。</p>
+        <p class="note">画像は公式サイトのものです。この端末で個人的に楽しむためだけに使い、画像パックをほかの人に渡したり、公開したりしないでください。</p>
+        ${packInfo ? '<div class="btns"><button class="btn danger" id="packdelete">取り込んだ画像を削除</button></div>' : ''}
+      </details>
     </section>`;
   const unofficial = catalog.series.reduce((n, s) => n + s.cards.filter((c) => c.official === false).length, 0);
   $main.innerHTML = `
+    ${packSection}
     <section class="panel">
       <h2>バックアップ</h2>
       <p class="note">所持枚数はこの端末のブラウザ内に自動保存されます（端末間の同期はありません）。iPhoneでは、Safariで開いたページとホーム画面のアプリは保存場所が別です。定期的にバックアップを保存してください。</p>
@@ -855,18 +768,6 @@ function renderSettings() {
       <p class="note">復元は、所持枚数のバックアップ（Ver.1.6.0以降）と、所持チェックだけの旧バックアップ（Ver.1.5.1まで。所持＝1枚として読み込み）のどちらにも対応しています。</p>
       ${v1Saved ? `<p class="note" data-test="v1saved">枚数管理への移行前のデータ（${esc(new Date(v1Saved.at).toLocaleString('ja-JP'))}に移行）を、この端末に控えとして残しています。</p>
       <div class="btns"><button class="btn" id="exportv1">移行前のデータを書き出す</button></div>` : ''}
-    </section>
-    ${packSection}
-    <section class="panel">
-      <h2>ホーム画面のアイコン（この端末だけ）</h2>
-      <div class="iconrow"><img id="iconpreview" src="${esc(customIcon?.['apple-touch-icon'] ?? 'icons/apple-touch-icon.png')}" alt="現在のアイコン" width="72" height="72"><p id="iconstate" class="progress-line">${customIcon ? '<span class="ok">✓ 自分で設定したアイコンを使用中</span>' : '標準のアイコンを使用中'}</p></div>
-      <div class="btns">
-        <label class="btn primary" for="iconfile">画像を選んでアイコンにする</label>
-        <input type="file" id="iconfile" accept="image/*" class="sr">
-        ${customIcon ? '<button class="btn" id="iconreset">標準のアイコンに戻す</button>' : ''}
-      </div>
-      <p class="note">選んだ画像はこの端末の中だけに保存され、サーバーには送りません（ほかの人の端末や公開中のアイコンは変わりません）。設定したあとで「ホーム画面に追加」すると、このアイコンになります。</p>
-      <p class="note">すでにホーム画面に追加している場合、アイコンを変えるには、いったんホーム画面から削除して追加し直す必要があります。<b>iPhoneでは、ホーム画面のアプリを削除すると、その中の所持チェックと取り込んだ画像も消えます。</b>先に「バックアップを保存」し、追加し直したあとで復元と画像パックの取り込みをしてください。iPhoneでは、Safariで開いた画面でアイコンを設定してから「ホーム画面に追加」します。</p>
     </section>
     <section class="panel">
       <h2>オフライン表示</h2>
@@ -913,8 +814,6 @@ function renderSettings() {
   $main.querySelector('#cacheimgs')?.addEventListener('click', cacheAllImages);
   $main.querySelector('#packfile')?.addEventListener('change', importPack);
   $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
-  $main.querySelector('#iconfile')?.addEventListener('change', pickIcon);
-  $main.querySelector('#iconreset')?.addEventListener('click', resetIcon);
   $main.querySelector('#update').addEventListener('click', doUpdate);
   refreshOfflineState();
 }
