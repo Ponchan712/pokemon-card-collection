@@ -102,6 +102,7 @@ main {
 .overall .bar { background: rgba(255,255,255,.25); margin: 10px 0 12px; }
 .overall .bar > span { background: var(--yellow); }
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; text-align: center; }
+.stats .alllink { color: #fff; font-weight: 800; font-size: 14px; text-decoration: none; display: flex; align-items: center; justify-content: center; height: 100%; line-height: 1.3; }
 .stats div { background: rgba(255,255,255,.1); border-radius: 10px; padding: 8px 4px; }
 .stats b { display: block; font-size: 22px; }
 .stats span { font-size: 12px; color: #dfe6f5; }
@@ -122,10 +123,34 @@ main {
 .series .nums b { color: var(--ink); font-size: 16px; }
 .series .nums .r { font-weight: 800; color: var(--green-ink); }
 .series .complete { color: var(--green-ink); font-weight: 800; font-size: 13px; }
+.series .sub { margin-top: 4px; }
+.series .sub b { color: var(--ink); }
+/* レアリティ別の集計 */
+.rscope { margin-bottom: 8px; }
+.rscope button { min-height: 36px; font-size: 13px; padding: 0 2px; }
+.rlist { display: grid; gap: 6px; grid-template-columns: 1fr; }
+@media (min-width: 760px) { .rlist { grid-template-columns: 1fr 1fr; } }
+.rrow {
+  display: grid; grid-template-columns: 64px 1fr; grid-template-areas: "n nums" "n bar" "n sub"; column-gap: 10px; row-gap: 3px; align-items: center;
+  text-decoration: none; color: inherit; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card);
+}
+.rrow:active { background: #f6f8fc; }
+.rrow .rname { grid-area: n; font-weight: 900; font-size: 15px; text-align: center; background: var(--yellow-soft); color: #5c4700; border-radius: 8px; padding: 6px 2px; word-break: keep-all; }
+.rrow .rnums { grid-area: nums; font-size: 14px; color: var(--muted); display: flex; justify-content: space-between; }
+.rrow .rnums b { color: var(--ink); font-size: 15px; }
+.rrow .rrate { font-weight: 800; color: var(--green-ink); }
+.rrow .bar { grid-area: bar; height: 8px; display: block; }
+.rrow .rsub { grid-area: sub; font-size: 12px; color: var(--muted); }
+.rrow .rsub b { color: var(--ink); }
+.rdetails { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 0 10px; margin-bottom: 8px; }
+.rdetails summary { min-height: 44px; display: flex; align-items: center; font-weight: 800; font-size: 14px; color: var(--navy); cursor: pointer; }
+.rdetails[open] { padding-bottom: 10px; }
 .series .chev { color: var(--muted); font-size: 24px; }
 
 /* ---------- カード一覧 ---------- */
-.listhead { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.listhead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-bottom: 8px; }
+.listhead .lsub { flex-basis: 100%; font-size: 13px; color: var(--muted); }
+.listhead .lsub b { color: var(--ink); }
 .listhead .bar { flex: 1; }
 .listhead .count { font-weight: 800; white-space: nowrap; }
 .listhead .count .r { color: var(--green-ink); margin-left: 6px; }
@@ -163,13 +188,24 @@ main {
 .cell .meta { font-size: 11px; color: var(--muted); padding: 3px 6px 0; display: flex; justify-content: space-between; gap: 4px; white-space: nowrap; }
 .cell .meta .rar { font-weight: 800; color: var(--ink); }
 .cell .cname { font-size: 12px; font-weight: 700; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cell .check {
-  margin: 4px; min-height: 40px; border-radius: 8px; border: 1.5px solid var(--border); background: #f7f8fb;
-  font-size: 13px; font-weight: 800; color: var(--muted); display: flex; align-items: center; justify-content: center; gap: 4px;
+/* 所持枚数（－ 3枚 ＋）：スマホの3列表示でも押しやすい大きさ（高さ40px） */
+.qty { display: grid; grid-template-columns: 34px minmax(0, 1fr) 34px; gap: 2px; margin: 4px 3px; }
+.qty button {
+  min-height: 40px; border-radius: 8px; border: 1.5px solid var(--border); background: #f7f8fb;
+  font-weight: 800; color: var(--ink); padding: 0; touch-action: manipulation; user-select: none; -webkit-user-select: none;
 }
-.cell .check .box { width: 18px; height: 18px; border: 2px solid #9aa3b5; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; color: #fff; }
-.cell.owned .check { background: var(--green-bg); border-color: var(--green); color: var(--green-ink); }
-.cell.owned .check .box { background: var(--green); border-color: var(--green); }
+.qty .qbtn { font-size: 20px; line-height: 1; color: var(--navy); }
+.qty .qbtn:disabled { color: #b6bdcc; cursor: default; }
+.qty .qnum { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; }
+.qty .qnum b { font-size: 15px; color: var(--ink); margin-right: 1px; }
+.qty.on .qnum { background: var(--green-bg); border-color: var(--green); color: var(--green-ink); }
+.qty.on .qnum b { color: var(--green-ink); }
+.viewer .vqty { grid-template-columns: 48px minmax(64px, auto) 48px; margin: 0; flex: none; }
+.viewer .vqty button { min-height: 48px; }
+.viewer .vqty .qnum { padding: 0 8px; font-size: 14px; }
+.viewer .vqty .qnum b { font-size: 20px; }
+.countin { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 700; margin: 10px 0; }
+.countin input { width: 120px; min-height: 48px; font-size: 24px; text-align: right; border: 1.5px solid var(--border); border-radius: 12px; padding: 6px 12px; }
 .empty { text-align: center; color: var(--muted); padding: 30px 0; }
 
 /* ---------- 拡大表示 ---------- */
@@ -199,7 +235,6 @@ dialog::backdrop { background: rgba(10, 16, 30, .72); }
 .viewer .vinfo .t b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .viewer .vinfo .t span { font-size: 13px; color: var(--muted); }
 .viewer .vclose { position: absolute; top: -6px; right: -6px; width: 44px; height: 44px; border-radius: 50%; border: 0; background: #fff; font-size: 22px; font-weight: 800; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
-.viewer .vtoggle.on { background: var(--green); border-color: var(--green); color: #fff; }
 .viewer .vnav { display: flex; gap: 10px; width: 100%; }
 .viewer .vnav .btn { flex: 1; background: #fff; }
 .viewer .vnav .btn:disabled { opacity: 1; background: #c9cfdb; border-color: #c9cfdb; color: #5a6478; }
