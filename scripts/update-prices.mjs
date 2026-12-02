@@ -22,22 +22,25 @@ if (!KEY) {
 }
 
 const catalog = prepareCatalog(JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'cards.json'), 'utf8')));
-let prev = null;
+let prev = null, prevRaw = null;
 if (fs.existsSync(ENC)) {
-  prev = parseFeed(await decryptFeed(JSON.parse(fs.readFileSync(ENC, 'utf8')), KEY), catalog); // 失敗したらここで止まる（上書きしない）
+  prevRaw = await decryptFeed(JSON.parse(fs.readFileSync(ENC, 'utf8')), KEY); // 失敗したらここで止まる（上書きしない）
+  prev = parseFeed(prevRaw, catalog);
 }
 const seedArg = process.argv.find((a) => a.startsWith('--seed='));
 if (!prev && seedArg) prev = parseFeed(JSON.parse(fs.readFileSync(seedArg.slice(7), 'utf8')), catalog);
 const prevCards = prev ? Object.fromEntries(Object.entries(prev.cards).map(([id, l]) => [id, l.map(({ p, at }) => ({ p, at }))])) : {};
 
-const { cards, latest, added } = await collect(catalog, prevCards, fetchPage);
+// 省かれたカードの補完は1日1回まで（取得元への負担を小さくする）
+const supplement = !prevRaw?.supplementAt || Date.now() - Date.parse(prevRaw.supplementAt) > 20 * 3600 * 1000;
+const { cards, latest, added } = await collect(catalog, prevCards, (code, kind) => fetchPage(code, kind), { supplement });
 if (fs.existsSync(ENC) && added === 0) {
   console.log('新しい記録はありません（取得元がまだ更新されていない）。ファイルは変えません。');
   process.exit(0);
 }
 // 取得日時：今回の最終記録日と前回のうち新しい方（古い日付に戻さない）
 const cand = [latest ? `${latest}T00:00:00+09:00` : null, prev?.fetchedAt].filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
-const feed = { ...makeFeed(cards, null), fetchedAt: cand.at(-1) };
+const feed = { ...makeFeed(cards, null), fetchedAt: cand.at(-1), supplementAt: supplement ? new Date().toISOString() : prevRaw?.supplementAt ?? null };
 parseFeed(feed, catalog); // 形を確かめてから書く
 fs.writeFileSync(ENC, JSON.stringify(await encryptFeed(feed, KEY)));
 console.log(`保存：data/prices.enc（暗号化済み）`);

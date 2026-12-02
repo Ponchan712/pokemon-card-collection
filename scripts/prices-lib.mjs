@@ -74,11 +74,12 @@ export function matchRows(catalog, code, rows) {
  * getHtml(code) がページの HTML を返す。読めなかったシリーズは前回までの価格をそのまま残す。
  * 戻り値：{ cards, latest（最終記録日）, report, added（追加した記録の数） }
  */
-export async function collect(catalog, prevCards, getHtml, { wait = 1500, log = console.log } = {}) {
+export async function collect(catalog, prevCards, getHtml, { wait = 1500, log = console.log, supplement = false, maxCards = 30 } = {}) {
   const cards = structuredClone(prevCards ?? {});
   const report = { at: new Date().toISOString(), source: SOURCE, series: {}, missing: {} };
   let latest = null, added = 0;
   const codes = Object.keys(PAGES);
+  const done = {}; // シリーズ → { last, matched:Set }
   for (const [i, code] of codes.entries()) {
     if (i && wait) await sleep(wait);
     let page;
@@ -100,11 +101,42 @@ export async function collect(catalog, prevCards, getHtml, { wait = 1500, log = 
       if (!list.some((x) => jstDate(x.at) === page.last)) { list.push({ p: r.buyLast, at }); added++; }
       cards[r.id] = list.sort((a, b) => a.at.localeCompare(b.at));
     }
+    done[code] = { last: page.last, matched: new Set(out.map((r) => r.id)) };
     const total = catalog.series.find((s) => s.code === code).cards.length;
     report.series[code] = { listed: page.rows.length, matched: out.length, priced, total, last: page.last };
     report.missing[code] = miss;
     if (!latest || page.last > latest) latest = page.last;
     log(`${code}：掲載 ${page.rows.length}・照合 ${out.length}・買取価格あり ${priced} ／ ${total} 種類（最終記録日 ${page.last}）${miss.length ? `　照合できない ${miss.length} 件` : ''}`);
+  }
+  // 補完：価格推移ページで省かれたカード（1日1回まで・1回あたり最大 maxCards 枚）
+  if (supplement) {
+    report.supplement = {};
+    let budget = maxCards;
+    for (const code of Object.keys(done)) {
+      const missing = catalog.series.find((s) => s.code === code).cards.map((c) => c.id).filter((id) => !done[code].matched.has(id));
+      if (!missing.length || budget <= 0) continue;
+      const sup = { missing: missing.length, onPackPage: 0, priced: 0, none: 0, errors: 0 };
+      report.supplement[code] = sup;
+      let entries;
+      try {
+        if (wait) await sleep(wait);
+        entries = parsePackPage(await getHtml(code, 'pack'));
+      } catch (e) { sup.errors++; log(`${code}：収録カードページを読めませんでした（${e.message}）`); continue; }
+      for (const { id, site } of matchPackEntries(catalog, code, entries, missing).slice(0, budget)) {
+        sup.onPackPage++;
+        budget--;
+        try {
+          if (wait) await sleep(wait);
+          const p = parseCardFragment(await getHtml(code, { card: site }));
+          if (p === null) { sup.none++; continue; }
+          sup.priced++;
+          const list = cards[id] ?? [];
+          if (!list.some((x) => jstDate(x.at) === done[code].last)) { list.push({ p, at: `${done[code].last}T00:00:00+09:00` }); added++; }
+          cards[id] = list.sort((a, b) => a.at.localeCompare(b.at));
+        } catch { sup.errors++; }
+      }
+      log(`${code}：省かれたカード ${missing.length} 種類のうち、収録カードページで照合 ${sup.onPackPage}・買取価格あり ${sup.priced}・掲載なし ${sup.none}`);
+    }
   }
   const all = catalog.series.reduce((n, s) => n + s.cards.length, 0);
   const ids = Object.keys(cards).filter((id) => catalog.byId.has(id));
@@ -113,9 +145,39 @@ export async function collect(catalog, prevCards, getHtml, { wait = 1500, log = 
   return { cards, latest, report, added };
 }
 
-/** 取得元のページを取りに行く（名乗りの User-Agent、リダイレクトは取得元の中だけ） */
-export async function fetchPage(code) {
-  const res = await fetch(SITE + PAGES[code], { headers: { 'User-Agent': UA }, redirect: 'follow' });
+// ---------- 補完：価格推移ページで省かれたカード（値動きのないカード） ----------
+// 取得元の「収録カード」ページ（/expansionpack/pack.php?exp=…）でそのカードの取得元IDを調べ、
+// カード別の価格の部品（/price/history.php?exp=…&c=ID）の「今の買取」を読む。照合の条件は本体と同じ（番号表記と名前）
+
+/** 収録カードページ：[{ site, label（番号表記）, name }] */
+export function parsePackPage(html) {
+  return [...html.matchAll(/imgthumb\.php\?f=(\d+)" alt="([^"]*)"[^>]*><\/div>\s*<div class="pcg-card__info">\s*<span class="pcg-card__num">#([^<]*)<\/span>/g)]
+    .map((m) => ({ site: m[1], name: text(m[2]), label: text(m[3]) }));
+}
+
+/** カード別の部品：今の買取価格（「—」なら null）。形が違えば Error */
+export function parseCardFragment(html) {
+  const m = html.match(/今の買取\s*(¥[\d,]+|—)/);
+  if (!m) throw new Error('カード別の価格の形式が想定と違います');
+  return yen(m[1]);
+}
+
+/** 省かれたカード（catalog にあって価格推移ページで照合されなかったもの）を、収録カードページの番号表記と名前で取得元IDに対応づける */
+export function matchPackEntries(catalog, code, entries, missingIds) {
+  const out = [];
+  for (const id of missingIds) {
+    const c = catalog.byId.get(id);
+    const label = c.numberLabel ?? `${c.number}/${c.numberTotal}`;
+    const hits = entries.filter((e) => e.label === label && nameKey(e.name) === nameKey(c.name));
+    if (hits.length === 1) out.push({ id, site: hits[0].site });
+  }
+  return out;
+}
+
+/** 取得元のページを取りに行く（名乗りの User-Agent、リダイレクトは取得元の中だけ）。kind：'chronicle'｜'pack'｜カード別は { card: 取得元ID } */
+export async function fetchPage(code, kind = 'chronicle') {
+  const p = kind === 'chronicle' ? PAGES[code] : kind === 'pack' ? `/expansionpack/pack.php?exp=${encodeURIComponent(code)}` : `/price/history.php?exp=${encodeURIComponent(code)}&c=${encodeURIComponent(kind.card)}`;
+  const res = await fetch(SITE + p, { headers: { 'User-Agent': UA }, redirect: 'follow' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   if (!res.url.startsWith(SITE + '/')) throw new Error(`取得元の外に移動しました（${res.url}）`);
   return res.text();
