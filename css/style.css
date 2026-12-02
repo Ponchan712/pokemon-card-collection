@@ -224,7 +224,7 @@ dialog::backdrop { background: rgba(10, 16, 30, .72); }
 .crop-right img { left: -100%; }
 .crop-top img, .crop-bottom img { width: 100% !important; height: 200% !important; }
 .crop-bottom img { top: -100%; }
-.viewer .vimgwrap { width: min(100%, calc((100dvh - 230px) * 63 / 88)); border-radius: 10px; overflow: hidden; background: #222; }
+.viewer .vimgwrap { width: min(100%, calc((100dvh - 330px) * 63 / 88)); border-radius: 10px; overflow: hidden; background: #222; }
 .viewer .vimgwrap > img { width: 100%; height: auto; display: block; }
 .viewer .vimgwrap.vcrop-top, .viewer .vimgwrap.vcrop-bottom { width: 100%; }
 .viewer .vimgwrap.vfull { width: 100%; }
@@ -306,3 +306,57 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .toast.error { background: var(--danger); }
+
+/* ---------- 買取相場（Ver.1.7.0） ---------- */
+/* カード写真のすぐ下：1行目「買取相場」と変動、2行目に価格。3列表示でもはみ出さない（長い数字は縮める） */
+.cell .pr { padding: 3px 6px 0; display: grid; grid-template-columns: minmax(0, 1fr); line-height: 1.3; }
+.cell .pr .pl { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.cell .pr .chg { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cell .pr .pv { font-size: clamp(12px, 3.6vw, 15px); font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.cell .pr.nop .pv { font-size: 11px; font-weight: 700; color: var(--muted); }
+.cell .ev { font-size: 10px; color: var(--muted); padding: 0 6px 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cell .ev b { font-size: 11px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.chg.up { color: #b42318; font-weight: 800; }   /* 上昇 */
+.chg.down { color: #1d4ed8; font-weight: 800; } /* 下落 */
+.chg.flat, .chg.none { color: var(--muted); }
+.row2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) !important; }
+.row2 #q { grid-column: 1 / -1; }
+/* ホーム：参考資産額 */
+.asset .abig { font-size: 32px; font-weight: 800; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.asset .partial { font-size: 13px; font-weight: 700; color: #7a4b00; background: #fff4d6; border-radius: 8px; padding: 6px 8px; }
+.astats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0 6px; }
+.astats div { background: #f4f6fa; border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.astats span { font-size: 12px; color: var(--muted); }
+.astats small { font-size: 11px; font-weight: 400; color: var(--muted); }
+.astats b { font-size: 16px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.sval b, .rval b, .lval b { color: var(--ink); }
+.sval small, .rval small, .lval small { color: #7a4b00; }
+.rrow .rval { grid-column: 2; font-size: 12px; color: var(--muted); }
+/* 拡大画面 */
+.viewer { overflow-y: auto; }
+.viewer .vclose { top: 4px; right: 4px; z-index: 2; }
+.viewer .vprice { background: var(--card); border-radius: 12px; padding: 10px 12px; width: 100%; display: grid; gap: 6px; }
+.viewer .vp1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.viewer .vp1 .pl { font-size: 13px; color: var(--muted); }
+.viewer .vp1 .pv { font-size: 24px; font-variant-numeric: tabular-nums; }
+.viewer .vp1 .chg { font-size: 14px; }
+.viewer .vprice p { margin: 0; }
+.viewer .vev b { margin-left: 6px; font-variant-numeric: tabular-nums; }
+.vperiod button { min-height: 36px; font-size: 13px; }
+.chart { margin: 0; }
+.chart svg { width: 100%; height: auto; display: block; }
+.chart .ax { stroke: #c9cfdb; stroke-width: 1; }
+.chart text { font-size: 10px; fill: var(--muted); }
+.chart .ln polyline { stroke-width: 2; }
+.chart .ln0 polyline { stroke: var(--navy-soft); } .chart .ln0 circle, .lg0 { fill: var(--navy-soft); color: var(--navy-soft); }
+.chart .ln1 polyline { stroke: #c2410c; } .chart .ln1 circle, .lg1 { fill: #c2410c; color: #c2410c; }
+.chart .ln2 polyline { stroke: #15803d; } .chart .ln2 circle, .lg2 { fill: #15803d; color: #15803d; }
+.chartnone { background: #f4f6fa; border-radius: 10px; padding: 18px 8px; text-align: center; color: var(--muted); font-size: 14px; margin: 0; }
+.vhist summary { font-size: 13px; font-weight: 700; color: var(--navy-soft); min-height: 36px; display: flex; align-items: center; cursor: pointer; }
+.vhist ul { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+.vhist li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 8px; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.vhist li span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.btn.small { min-height: 32px; padding: 2px 10px; font-size: 12px; }
+.fld { display: grid; gap: 4px; font-size: 14px; font-weight: 700; margin: 8px 0; }
+.fld input { min-height: 44px; font-size: 16px; border: 1.5px solid var(--border); border-radius: 10px; padding: 6px 10px; font-weight: 400; }
+.warnline { color: var(--danger); font-weight: 700; }

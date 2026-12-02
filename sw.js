@@ -2,7 +2,8 @@
 // - アプリ本体（HTML・CSS・JS・カードデータ）：通信できるときは最新を使い（network-first）、できないときは保存済みのコピー
 // - カード画像・パッケージ画像：保存済みならそれを使う（cache-first）。画像キャッシュは版をまたいで残す
 // - 所持データは IndexedDB/localStorage にあり、ここでは扱わない（キャッシュ削除・更新でも消えない）
-const VERSION = 'v1.6.0';
+// - 買取相場データ（data/prices.json）はアプリ本体と別：ここでは保存せず、アプリが最後に正常取得したものを端末内（IndexedDB）に残す
+const VERSION = 'v1.7.0';
 const APP_CACHE = `pcc-app-${VERSION}`;
 const IMAGE_CACHE = 'pcc-images';
 const CORE = [
@@ -46,6 +47,7 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (url.pathname.endsWith('/data/prices.json')) return; // 相場データは毎回サーバーへ（アプリ本体の版とは別に更新）
   if (url.pathname.includes('/images/')) event.respondWith(cacheFirst(req));
   else if (ICON_RE.test(url.pathname)) event.respondWith(customIconOr(req, url));
   else event.respondWith(networkFirst(req));
@@ -77,7 +79,9 @@ async function cacheFirst(req) {
 async function networkFirst(req) {
   const cache = await caches.open(APP_CACHE);
   try {
-    const res = await withTimeout(fetch(req), NETWORK_TIMEOUT_MS);
+    // ブラウザのHTTPキャッシュに残った古い本体を使わないよう、毎回サーバーに更新を確かめる（iPhoneで古い画面が残るのを防ぐ）
+    // （ページ移動の要求には設定を付けられないので、同じURLで取り直す）
+    const res = await withTimeout(fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' }), NETWORK_TIMEOUT_MS);
     // 中継サーバーが止まっているとき等の 5xx は「オフライン」とみなして保存済みのコピーを使う
     if (!res.ok && res.status >= 500) throw new Error(`status ${res.status}`);
     if (res.ok && res.type === 'basic') cache.put(stripQuery(req), res.clone());

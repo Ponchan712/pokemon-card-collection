@@ -2,9 +2,10 @@
 import {
   Store, emptyState, prepareCatalog, totals, seriesStats, countOf, setCount, parseCount, clearOwned,
   filterCards, raritiesOf, rarityStats, allCards, exportBackup, parseBackup, orphanIds, MAX_COUNT,
+  priceInfo, priceHistory, valueStats, sortCards, parsePrice, addPrice, removePrice, parseFeed,
 } from './core.js';
 
-export const APP_VERSION = '1.6.0';
+export const APP_VERSION = '1.7.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -308,9 +309,123 @@ async function boot() {
     else setTimeout(() => toast('所持データの移行を保存できませんでした（元のデータはそのまま残しています）', true), 300);
   }
   await applyCustomIcon();
+  // 最後に正常取得した公開の相場データ（端末内）。壊れていれば使わない
+  try {
+    const saved = await store.loadFeed();
+    if (saved) feed = parseFeed(saved, catalog);
+  } catch {}
   window.addEventListener('hashchange', route);
   route();
   registerSW();
+  // 最新相場の確認：起動時と、開いている間は1時間ごと（公開の相場データの更新は1時間ごとより速くならない）
+  refreshFeed();
+  setInterval(() => { if (navigator.onLine) refreshFeed(); }, 60 * 60 * 1000);
+  window.addEventListener('online', () => refreshFeed());
+  window.addEventListener('offline', () => { if (location.hash === '' || location.hash === '#/') renderHome(); });
+}
+
+// ---------- 買取相場 ----------
+
+/** 公開の相場データ（許諾のある取得元から取得したもの。アプリ本体とは別ファイル）。なければ null */
+let feed = null;
+/** 公開の相場データの確認状況：idle｜loading｜ok｜none（公開データなし）｜error */
+let feedStatus = { state: 'idle', msg: '', checkedAt: null };
+const FEED_URL = 'data/prices.json';
+
+/**
+ * 公開の相場データを取りに行く。取得や確認に失敗しても、最後に正常取得したデータは消さない。
+ * 取得日時が今のデータより古いものは使わない（古い価格を最新として表示しない）
+ */
+async function refreshFeed(manual = false) {
+  if (feedStatus.state === 'loading') return;
+  feedStatus = { state: 'loading', msg: '確認中…', checkedAt: null };
+  drawFeedState();
+  let next = feedStatus;
+  try {
+    if (!navigator.onLine) throw Object.assign(new Error('オフラインのため取得できません'), { offline: true });
+    const res = await fetch(`${FEED_URL}?t=${Date.now()}`, { cache: 'no-store' });
+    if (res.status === 404) {
+      next = { state: 'none', msg: '公開の買取相場データはまだありません', checkedAt: new Date().toISOString() };
+    } else if (!res.ok) {
+      throw new Error(`相場データを取得できませんでした（${res.status}）`);
+    } else {
+      const f = parseFeed(await res.json(), catalog);
+      if (!feed || f.fetchedAt >= feed.fetchedAt) {
+        const changed = !feed || f.fetchedAt !== feed.fetchedAt;
+        feed = f;
+        if (changed) await store.saveFeed(f);
+        if (changed) redrawPrices();
+      }
+      next = { state: 'ok', msg: '', checkedAt: new Date().toISOString() };
+    }
+  } catch (e) {
+    next = { state: 'error', msg: e?.message ?? '取得できませんでした', checkedAt: new Date().toISOString() };
+  }
+  feedStatus = next;
+  drawFeedState();
+  if (manual) {
+    if (next.state === 'ok') toast(`最新取得相場を確認しました（${feed?.source ?? ''}）`);
+    else if (next.state === 'none') toast('公開の買取相場データはまだありません');
+    else toast(`${next.msg}（前回の価格はそのまま表示します）`, true);
+  }
+}
+
+const dt = (iso) => (iso ? new Date(iso).toLocaleString('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
+const yen = (n) => `¥${fmt(n)}`;
+
+/** 価格の変動（同じ取得元の前回価格との比較） */
+function changeHtml(pi, withPct = false) {
+  if (!pi) return '';
+  if (pi.diff === null) return '<span class="chg none" data-chg="none">比較対象なし</span>';
+  if (pi.diff === 0) return `<span class="chg flat" data-chg="flat">→ 変動なし${withPct ? '（0.0%）' : ''}</span>`;
+  const up = pi.diff > 0;
+  const p = withPct && pi.pctChange !== null ? `（${up ? '+' : ''}${pi.pctChange.toFixed(1)}%）` : '';
+  return `<span class="chg ${up ? 'up' : 'down'}" data-chg="${up ? 'up' : 'down'}">${up ? '↑' : '↓'} ${fmt(Math.abs(pi.diff))}円${p}</span>`;
+}
+
+/** カード写真のすぐ下：買取相場（未取得なら「相場未取得」。0円は ¥0） */
+function priceHtml(c) {
+  const pi = priceInfo(state, feed, c.id);
+  return `<div class="pr${pi ? '' : ' nop'}" data-test="price"><span class="pl">買取相場</span>
+    <b class="pv">${pi ? yen(pi.p) : '相場未取得'}</b>${pi ? changeHtml(pi) : ''}</div>`;
+}
+
+/** 枚数の下：評価額（所持枚数×買取価格） */
+function evalHtml(c) {
+  const pi = priceInfo(state, feed, c.id);
+  const n = countOf(state, c.id);
+  return `<div class="ev" data-test="eval">評価額 <b>${pi ? yen(n * pi.p) : '－'}</b></div>`;
+}
+
+/** 価格が変わったとき：一覧はカードごとに書き換え（スクロール位置はそのまま）、ほかの画面は作り直す */
+function redrawPrices() {
+  if ($main.querySelector('#grid')) {
+    for (const el of $main.querySelectorAll('.cell[data-id]')) updateCell(el.dataset.id);
+    updateListHead();
+  } else if ($main.querySelector('.overall')) renderHome();
+  if ($viewer.open) drawViewer($viewer.dataset.id, viewerFull);
+  drawFeedState();
+}
+
+/** 設定画面の相場の状態 */
+function drawFeedState() {
+  const $s = document.getElementById('pricestate');
+  if (!$s) return;
+  const btn = document.getElementById('pricefetch');
+  if (btn) btn.disabled = feedStatus.state === 'loading';
+  const bar = document.getElementById('pricebar');
+  if (bar) bar.style.width = feedStatus.state === 'loading' ? '60%' : '100%';
+  $s.innerHTML = feedStateHtml();
+}
+
+function feedStateHtml() {
+  const last = feed
+    ? `<span class="ok">✓ 最新取得相場：${esc(feed.source)}（買取価格）・${esc(dt(feed.fetchedAt))} 取得・${fmt(Object.keys(feed.cards).length)} 種類</span>`
+    : '公開の買取相場データ：なし';
+  const st = feedStatus.state === 'loading' ? '<br>最新相場を確認中…'
+    : feedStatus.state === 'error' ? `<br><span class="warnline">${esc(feedStatus.msg)}。${feed ? '前回取得した価格をそのまま表示しています。' : ''}</span>`
+      : feedStatus.state === 'none' ? `<br>${esc(feedStatus.msg)}（${esc(dt(feedStatus.checkedAt))} 確認）` : feedStatus.checkedAt ? `<br>${esc(dt(feedStatus.checkedAt))} に確認` : '';
+  return `${last}${st}`;
 }
 
 function route() {
@@ -321,7 +436,7 @@ function route() {
   document.querySelectorAll('.tabbar a').forEach((a) => a.removeAttribute('aria-current'));
   const code = m ? decodeURIComponent(m[1]) : null;
   if (m && (code === ALL || catalog.series.some((s) => s.code === code))) {
-    if (m[2] !== undefined) filters[code] = { own: 'all', rarity: decodeURIComponent(m[2]), q: '' };
+    if (m[2] !== undefined) filters[code] = { own: 'all', rarity: decodeURIComponent(m[2]), q: '', sort: filters[code]?.sort ?? 'number' };
     renderList(code);
     document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
   } else if (h === '/settings') {
@@ -368,6 +483,7 @@ function renderHome() {
         <div><a class="alllink" href="#/s/all">全カード<br>一覧 ›</a></div>
       </div>
     </section>
+    ${assetHtml()}
     <div class="series-list">
       ${catalog.series.map((s) => {
         const st = seriesStats(state, s);
@@ -379,6 +495,7 @@ function renderHome() {
             <div class="nums"><span><b data-test="owned">${st.owned}</b> / <span data-test="total">${st.total}</span> 種類</span><span class="r" data-test="rate">${pct(st.rate)}%</span></div>
             <div class="bar" role="progressbar" aria-label="${esc(s.name)}の達成率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${st.rate}"><span style="width:${st.rate}%"></span></div>
             <div class="note sub" data-test="sub">${st.complete ? '<span class="complete">★ COMPLETE</span>' : `未所持 <b data-test="missing">${st.missing}</b> 種類`}・計 <b data-test="copies">${fmt(st.copies)}</b> 枚・重複 <b data-test="dupes">${fmt(st.dupes)}</b> 枚</div>
+            <div class="note sub">${valueLineHtml(valueStats(state, feed, s.cards), 'sval')}</div>
           </div>
           <span class="chev" aria-hidden="true">›</span>
         </a>`;
@@ -419,7 +536,33 @@ function rarityTableHtml(code) {
       <span class="rnums"><span><b data-k="owned">${r.owned}</b> / <span data-k="total">${r.total}</span> 種類</span><span class="rrate" data-k="rate">${pct(r.rate)}%</span></span>
       <span class="bar" role="progressbar" aria-label="${esc(rarityLabel(r.rarity))}の達成率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${r.rate}"><span style="width:${r.rate}%"></span></span>
       <span class="rsub">未所持 <b data-k="missing">${r.missing}</b>・計 <b data-k="copies">${fmt(r.copies)}</b> 枚・重複 <b data-k="dupes">${fmt(r.dupes)}</b> 枚</span>
+      ${valueLineHtml(valueStats(state, feed, s.cards.filter((c) => c.rarity === r.rarity)), 'rval')}
     </a>`).join('')}</div>`;
+}
+
+/** シリーズ・レアリティの参考資産額の1行（価格未取得の所持カードがあれば、取得済み価格だけの評価と明示） */
+function valueLineHtml(v, cls) {
+  return `<span class="${cls}" data-test="value">参考資産額 <b data-k="value">${v.ownedPriced ? yen(v.total) : '－'}</b>${v.partial ? `<small data-k="partial">（取得済み価格のみ・未取得 ${v.unpricedTypes} 種類）</small>` : ''}</span>`;
+}
+
+/** ホーム：コレクションの参考資産額（買取価格ベース） */
+function assetHtml() {
+  const v = valueStats(state, feed, allCards(catalog));
+  const own = Object.values(state.prices ?? {}).reduce((n, l) => n + l.length, 0);
+  const off = !navigator.onLine;
+  const src = feed ? `最新取得相場：${esc(feed.source)}・${esc(dt(feed.fetchedAt))} 取得（リアルタイム価格ではありません）` : '公開の買取相場データはまだありません。';
+  return `<section class="panel asset" data-test="asset" aria-label="コレクションの参考資産額">
+    <h2>コレクションの参考資産額（買取価格）</h2>
+    <div class="abig" data-test="asset-total">${v.ownedPriced ? yen(v.total) : '－'}</div>
+    ${v.partial ? `<p class="partial" data-test="asset-partial">取得済み価格に基づく参考評価額です（価格未取得の所持カード ${v.unpricedTypes} 種類・${v.unpricedCopies} 枚は含みません）</p>` : ''}
+    <div class="astats">
+      <div><span>コレクション用評価額<small>（各カード1枚分）</small></span><b data-test="asset-collection">${v.ownedPriced ? yen(v.collection) : '－'}</b></div>
+      <div><span>重複カードの参考買取総額</span><b data-test="asset-dupes">${v.ownedPriced ? yen(v.dupes) : '－'}</b></div>
+      <div><span>価格取得率</span><b data-test="asset-coverage">${pct(v.coverage)}%<small>（${v.priced} / ${v.cards} 種類）</small></b></div>
+      <div><span>価格未取得の所持カード</span><b data-test="asset-unpriced">${v.unpricedTypes} 種類・${v.unpricedCopies} 枚</b></div>
+    </div>
+    <p class="note">${off ? '<b data-test="asset-offline">オフライン：</b>' : ''}${src}${own ? `自分で記録した買取価格 ${own} 件を含みます。` : 'カードの拡大画面で、お店で確認した買取価格を記録できます。'}</p>
+  </section>`;
 }
 
 // ---------- カード一覧 ----------
@@ -501,9 +644,11 @@ function cellHtml(c) {
       <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}
         <span class="badge" aria-hidden="true">✓</span></div>
     </button>
+    ${priceHtml(c)}
     <div class="meta"><span>${listSeries?.code === ALL ? `${esc(c.series)} ` : ''}${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
     <div class="cname" title="${esc(c.name)}">${esc(c.name)}</div>
     ${qtyHtml(c)}
+    ${evalHtml(c)}
   </div>`;
 }
 
@@ -514,13 +659,17 @@ function updateCell(id) {
   const n = countOf(state, id);
   el.classList.toggle('owned', n > 0);
   el.classList.toggle('dupe', n > 1);
-  el.querySelector('.qty').outerHTML = qtyHtml(catalog.byId.get(id));
+  const c = catalog.byId.get(id);
+  el.querySelector('.qty').outerHTML = qtyHtml(c);
+  el.querySelector('.pr').outerHTML = priceHtml(c);
+  el.querySelector('.ev').outerHTML = evalHtml(c);
 }
 
 function listHeadHtml(st) {
   return `<span class="count"><span data-test="owned">${st.owned}</span> / ${st.total}<span class="r" data-test="rate">${pct(st.rate)}%</span></span>
       <div class="bar" role="progressbar" aria-label="達成率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${st.rate}"><span style="width:${st.rate}%"></span></div>
-      <span class="lsub">未所持 <b data-test="missing">${st.missing}</b>・計 <b data-test="copies">${fmt(st.copies)}</b> 枚・重複 <b data-test="dupes">${fmt(st.dupes)}</b> 枚</span>`;
+      <span class="lsub">未所持 <b data-test="missing">${st.missing}</b>・計 <b data-test="copies">${fmt(st.copies)}</b> 枚・重複 <b data-test="dupes">${fmt(st.dupes)}</b> 枚</span>
+      <span class="lsub">${valueLineHtml(valueStats(state, feed, listSeries.cards), 'lval')}</span>`;
 }
 
 function updateListHead() {
@@ -538,6 +687,7 @@ function renderList(code) {
   const series = scopeSeries(code);
   listSeries = series;
   const f = (filters[code] ??= { own: 'all', rarity: '', q: '' });
+  f.sort ??= 'number';
   $title.textContent = code === ALL ? '全シリーズのカード' : `${series.name}（${series.code}）`;
   $back.classList.remove('hidden');
   const rarities = raritiesOf(series.cards, catalog.rarityOrder ?? []);
@@ -557,6 +707,11 @@ function renderList(code) {
           <option value="">全レアリティ</option>
           ${rarities.map((r) => `<option value="${esc(r)}"${f.rarity === r ? ' selected' : ''}>${esc(rarityLabel(r))}（${series.cards.filter((c) => c.rarity === r).length}）</option>`).join('')}
         </select>
+        <select id="sort" aria-label="並べ替え">
+          <option value="number"${f.sort === 'number' ? ' selected' : ''}>カード番号順</option>
+          <option value="high"${f.sort === 'high' ? ' selected' : ''}>買取価格が高い順</option>
+          <option value="low"${f.sort === 'low' ? ' selected' : ''}>買取価格が安い順</option>
+        </select>
         <input id="q" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="カード名・番号で検索" aria-label="カード名・番号で検索" value="${esc(f.q)}">
       </div>
     </div>
@@ -566,7 +721,7 @@ function renderList(code) {
   const $grid = $main.querySelector('#grid');
   const $info = $main.querySelector('#resultinfo');
   const draw = () => {
-    const list = filterCards(series.cards, state, f);
+    const list = sortCards(filterCards(series.cards, state, f), state, feed, f.sort);
     viewerList = list.map((c) => c.id);
     $info.textContent = `${list.length} 種類を表示中（全 ${series.cards.length} 種類）`;
     $grid.innerHTML = list.length ? list.map(cellHtml).join('') : '<p class="empty">該当するカードはありません</p>';
@@ -580,6 +735,7 @@ function renderList(code) {
   }));
   $main.querySelector('#rarity').addEventListener('change', (e) => { f.rarity = e.target.value; draw(); });
   $main.querySelector('#q').addEventListener('input', (e) => { f.q = e.target.value; draw(); });
+  $main.querySelector('#sort').addEventListener('change', (e) => { f.sort = e.target.value; draw(); });
 
   $grid.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-act]');
@@ -671,6 +827,7 @@ function drawViewer(id, full = false) {
       <div class="t"><b>${esc(c.name)}</b><span>${esc(series.code)} ${esc(numLabel(c))}・${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}</span></div>
       ${qtyHtml(c, 'qty vqty')}
     </div>
+    ${vpriceHtml(c)}
     ${c.official === false
       ? `<p class="vnote"><b>公式未掲載のカード</b>：${esc(c.note ?? '')}<br>${(c.sources ?? []).map((u) => /^https:\/\//.test(u) ? `<a href="${esc(u.split(' ')[0])}" target="_blank" rel="noopener noreferrer">${esc(new URL(u.split(' ')[0]).hostname)}</a>` : '').join('・')}${c.image && c.imageSource ? `<br>画像の出典：${esc(c.imageSource)}` : ''}</p>`
       : (/^https:\/\/www\.pokemon-card\.com\/card-search\//.test(c.officialUrl ?? '') ? `<p class="vnote"><a href="${esc(c.officialUrl)}" target="_blank" rel="noopener noreferrer">公式サイトのカード詳細を見る</a></p>` : '')}
@@ -690,11 +847,131 @@ $viewer.addEventListener('click', (e) => {
   const b = e.target.closest('[data-v]');
   if (!b) return;
   if (b.dataset.v === 'close') $viewer.close();
+  else if (b.dataset.v === 'period') { chartPeriod = b.dataset.p; drawViewer(id, viewerFull); }
+  else if (b.dataset.v === 'addprice') recordPrice(id);
+  else if (b.dataset.v === 'delprice') deletePrice(id, b.dataset.at, b.dataset.src);
   else if (b.dataset.v === 'full') drawViewer(id, true);
   else if (b.dataset.v === 'half') drawViewer(id, false);
   else if (b.dataset.v === 'prev' && viewerIndex > 0) { viewerIndex--; drawViewer(viewerList[viewerIndex]); }
   else if (b.dataset.v === 'next' && viewerIndex < viewerList.length - 1) { viewerIndex++; drawViewer(viewerList[viewerIndex]); }
 });
+
+// ---------- 拡大画面：買取相場・推移グラフ・価格の記録 ----------
+
+let chartPeriod = '30';
+const PERIODS = [['7', '7日間'], ['30', '30日間'], ['90', '90日間'], ['all', '全期間']];
+
+function vpriceHtml(c) {
+  const pi = priceInfo(state, feed, c.id);
+  const n = countOf(state, c.id);
+  const hist = priceHistory(state, feed, c.id);
+  const mine = state.prices?.[c.id] ?? [];
+  return `<section class="vprice" data-test="vprice">
+    <div class="vp1"><span class="pl">買取相場</span><b class="pv" data-test="vprice-value">${pi ? yen(pi.p) : '相場未取得'}</b>${pi ? changeHtml(pi, true) : ''}</div>
+    ${pi ? `<p class="note" data-test="vprice-src">取得元：${esc(pi.src)}・${esc(dt(pi.at))}${feed && pi.src === feed.source ? ' 取得（最新取得相場。リアルタイム価格ではありません）' : ' に確認（自分で記録した価格）'}${pi.prev ? `<br>前回（同じ取得元）：${yen(pi.prev.p)}・${esc(dt(pi.prev.at))}` : ''}</p>` : '<p class="note">このカードの買取価格はまだ記録・取得されていません（0円とは別です）。</p>'}
+    <p class="vev" data-test="vprice-eval">評価額（${n}枚 × 買取価格）<b>${pi ? yen(n * pi.p) : '－'}</b></p>
+    <div class="seg vperiod" role="group" aria-label="グラフの期間">${PERIODS.map(([p, l]) => `<button type="button" data-v="period" data-p="${p}" aria-pressed="${chartPeriod === p}">${l}</button>`).join('')}</div>
+    ${chartHtml(hist, chartPeriod)}
+    ${hist.length ? `<details class="vhist"><summary>価格の記録（${hist.length}件）</summary><ul>${[...hist].reverse().map((r) => `<li><span>${esc(dt(r.at))}</span><span>${esc(r.src)}</span><b>${yen(r.p)}</b>${mine.some((m) => m.at === r.at && m.src === r.src) ? `<button type="button" class="btn small" data-v="delprice" data-at="${esc(r.at)}" data-src="${esc(r.src)}" aria-label="この記録を削除">削除</button>` : ''}</li>`).join('')}</ul></details>` : ''}
+    <button type="button" class="btn" data-v="addprice">買取価格を記録する</button>
+  </section>`;
+}
+
+/**
+ * 価格推移グラフ（実際に取得・記録した価格だけを結ぶ。間の価格は作らない）。
+ * 期間内の記録が2件未満なら「履歴蓄積中」
+ */
+function chartHtml(hist, period) {
+  const now = Date.now();
+  const from = period === 'all' ? -Infinity : now - Number(period) * 86400000;
+  const pts = hist.filter((r) => Date.parse(r.at) >= from);
+  if (pts.length < 2) return `<p class="chartnone" data-test="chart-none">履歴蓄積中（この期間の記録 ${pts.length} 件）</p>`;
+  const W = 320, H = 140, L = 46, R = 8, T = 10, B = 22;
+  const xs = pts.map((r) => Date.parse(r.at));
+  const ys = pts.map((r) => r.p);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), yMin = Math.min(...ys), yMax = Math.max(...ys);
+  const pad = yMax === yMin ? Math.max(1, yMax * 0.1) : (yMax - yMin) * 0.1;
+  const lo = Math.max(0, yMin - pad), hi = yMax + pad;
+  const X = (x) => L + (x1 === x0 ? (W - L - R) / 2 : ((x - x0) / (x1 - x0)) * (W - L - R));
+  const Y = (y) => T + (1 - (y - lo) / (hi - lo)) * (H - T - B);
+  // 取得元ごとに線を分ける（違う取得元の価格をつながない）
+  const bySrc = {};
+  for (const r of pts) (bySrc[r.src] ??= []).push(r);
+  const lines = Object.entries(bySrc).map(([src, rs], i) => `<g class="ln ln${i % 3}"><polyline points="${rs.map((r) => `${X(Date.parse(r.at)).toFixed(1)},${Y(r.p).toFixed(1)}`).join(' ')}" fill="none"/>${rs.map((r) => `<circle cx="${X(Date.parse(r.at)).toFixed(1)}" cy="${Y(r.p).toFixed(1)}" r="3"><title>${esc(src)} ${esc(dt(r.at))} ${yen(r.p)}</title></circle>`).join('')}</g>`).join('');
+  const d = (t) => { const x = new Date(t); return `${x.getMonth() + 1}/${x.getDate()}`; };
+  const k = (v) => (v >= 10000 ? `${Math.round(v / 1000) / 10}万` : fmt(Math.round(v)));
+  return `<figure class="chart" data-test="chart" data-points="${pts.length}">
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="買取価格の推移（${pts.length}件）">
+      <line class="ax" x1="${L}" y1="${T}" x2="${L}" y2="${H - B}"/><line class="ax" x1="${L}" y1="${H - B}" x2="${W - R}" y2="${H - B}"/>
+      <text x="${L - 4}" y="${Y(yMax) + 4}" text-anchor="end">${k(yMax)}</text><text x="${L - 4}" y="${Y(yMin) + 4}" text-anchor="end">${k(yMin)}</text>
+      <text x="${L}" y="${H - 6}">${d(x0)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end">${d(x1)}</text>
+      ${lines}
+    </svg>
+    <figcaption class="note">${Object.keys(bySrc).map((s, i) => `<span class="lg lg${i % 3}">●</span>${esc(s)}`).join('　')}（実際に取得・記録した価格だけを表示）</figcaption>
+  </figure>`;
+}
+
+/** 自分で確認した買取価格を記録する（推測では入力しない：お店で確認した1枚あたりの買取価格） */
+function recordPrice(id) {
+  const c = catalog.byId.get(id);
+  let lastSrc = '';
+  try { lastSrc = localStorage.getItem('pcc-last-price-src') ?? ''; } catch {}
+  const now = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  const srcs = [...new Set(Object.values(state.prices ?? {}).flat().map((r) => r.src))];
+  return new Promise((resolve) => {
+    const dlg = document.createElement('dialog');
+    dlg.innerHTML = `<form method="dialog" class="dlg" novalidate><h2>買取価格を記録</h2>
+      <p class="note">${esc(numLabel(c))} ${esc(c.name)}（${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}）</p>
+      <label class="fld">1枚あたりの買取価格（円）<input type="text" id="pp" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="例 1800"></label>
+      <label class="fld">取得元（お店・サイトの名前）<input type="text" id="ps" maxlength="40" autocomplete="off" list="pslist" value="${esc(lastSrc)}" placeholder="例 カードラッシュ"></label>
+      <datalist id="pslist">${srcs.map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
+      <label class="fld">確認した日時<input type="datetime-local" id="pt" value="${now}"></label>
+      <p class="warn hidden" id="perr" role="alert"></p>
+      <p class="note">お店やサイトで<b>実際に確認した買取価格</b>だけを入力してください（販売価格・出品価格・取引価格は入力しない）。このカードと同じシリーズ・番号・レアリティの価格かを確かめてください。記録はこの端末の中だけに保存されます。</p>
+      <div class="btns"><button class="btn" value="cancel">キャンセル</button><button class="btn primary" value="ok">記録する</button></div></form>`;
+    const $p = dlg.querySelector('#pp'), $s = dlg.querySelector('#ps'), $t = dlg.querySelector('#pt'), $e = dlg.querySelector('#perr');
+    const fail = (m, el) => { $e.textContent = m; $e.classList.remove('hidden'); el.focus(); };
+    dlg.querySelector('form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (e.submitter?.value === 'cancel') { dlg.close(); return; }
+      const p = parsePrice($p.value);
+      if (p === null) return fail(`「${$p.value.slice(0, 12)}」は登録できません。0円以上の整数で入力してください（マイナス・小数は不可）。`, $p);
+      const src = $s.value.trim();
+      if (!src) return fail('取得元（お店・サイトの名前）を入力してください。', $s);
+      const at = Date.parse($t.value);
+      if (Number.isNaN(at)) return fail('確認した日時を入力してください。', $t);
+      if (at > Date.now() + 5 * 60000) return fail('未来の日時は記録できません。', $t);
+      try {
+        state = addPrice(state, id, { p, at: new Date(at).toISOString(), src });
+      } catch (err) {
+        return fail(err.message, $p);
+      }
+      try { localStorage.setItem('pcc-last-price-src', src); } catch {}
+      persist();
+      dlg.close();
+      toast(`買取価格 ${yen(p)} を記録しました`);
+      afterPriceChange(id);
+    });
+    dlg.addEventListener('close', () => { resolve(); dlg.remove(); }, { once: true });
+    document.body.appendChild(dlg);
+    dlg.showModal();
+    $p.focus({ preventScroll: true });
+  });
+}
+
+async function deletePrice(id, at, src) {
+  const ok = await confirmDialog({ title: 'この記録を削除しますか？', body: `<p>${esc(dt(at))}・${esc(src)} の買取価格の記録を削除します。</p>`, ok: '削除する', danger: true });
+  if (!ok) return;
+  state = removePrice(state, id, at, src);
+  persist();
+  afterPriceChange(id);
+}
+
+function afterPriceChange(id) {
+  updateCell(id);
+  updateListHead();
+  if ($viewer.open) drawViewer(id, viewerFull);
+}
 
 // ---------- 確認ダイアログ ----------
 
@@ -757,6 +1034,15 @@ function renderSettings() {
   const unofficial = catalog.series.reduce((n, s) => n + s.cards.filter((c) => c.official === false).length, 0);
   $main.innerHTML = `
     ${packSection}
+    <section class="panel" data-test="prices">
+      <h2>買取相場</h2>
+      <div class="btns"><button class="btn primary wide" id="pricefetch">最新相場を取得</button></div>
+      <p id="pricestate" class="progress-line">${feedStateHtml()}</p>
+      <div class="bar"><span id="pricebar" style="width:100%"></span></div>
+      <p class="note">買取相場は<b>買取価格</b>（お店がカードを買い取る価格）だけを使います。販売価格・出品価格・取引価格は使いません。価格のないカードは「相場未取得」と表示し、0円としては数えません。</p>
+      <p class="note">公開の相場データは、利用条件で自動取得が認められた取得元が見つかった場合に、アプリ本体とは別に配信します（現在は該当する取得元がないため、配信していません）。アプリを開いている間は1時間ごとに確認し、取得できなかったときは前回の価格をそのまま使います。</p>
+      <p class="note">カードの拡大画面の「買取価格を記録する」で、お店で確認した買取価格をこの端末に記録できます（記録 <b data-test="own-prices">${Object.values(state.prices ?? {}).reduce((n, l) => n + l.length, 0)}</b> 件）。記録はバックアップに含まれます。</p>
+    </section>
     <section class="panel">
       <h2>バックアップ</h2>
       <p class="note">所持枚数はこの端末のブラウザ内に自動保存されます（端末間の同期はありません）。iPhoneでは、Safariで開いたページとホーム画面のアプリは保存場所が別です。定期的にバックアップを保存してください。</p>
@@ -814,6 +1100,7 @@ function renderSettings() {
   $main.querySelector('#cacheimgs')?.addEventListener('click', cacheAllImages);
   $main.querySelector('#packfile')?.addEventListener('change', importPack);
   $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
+  $main.querySelector('#pricefetch').addEventListener('click', () => refreshFeed(true));
   $main.querySelector('#update').addEventListener('click', doUpdate);
   refreshOfflineState();
 }
@@ -944,13 +1231,14 @@ async function doImport(e) {
     body: `<p>ファイル：${esc(file.name)}${parsed.exportedAt ? `<br>作成日時：${esc(new Date(parsed.exportedAt).toLocaleString('ja-JP'))}` : ''}</p>
       <p>形式：${parsed.format === 1 ? '<b data-test="fmt">旧形式（所持チェックのみ）</b>…所持のカードは1枚として読み込みます' : '<b data-test="fmt">所持枚数つき</b>'}</p>
       <p>所持済み：<b>${parsed.knownCount}</b> 種類・計 <b>${parsed.copies}</b> 枚（重複 ${parsed.dupes} 枚）${parsed.unknownCount ? `<br>ほかに現在の一覧にないカード ${parsed.unknownCount} 件（集計対象外として保持）` : ''}</p>
+      <p>買取価格の記録：${parsed.prices ? `<b data-test="bkprices">${parsed.priceCount}</b> 件（この端末の記録と置き換えます）` : 'なし（この端末の記録はそのまま残します）'}</p>
       <p class="warn">現在の所持データ（${cur.owned} 種類・計 ${cur.copies} 枚）は、このバックアップの内容に置き換わります。</p>`,
     ok: '復元する',
     danger: true,
   });
   if (!ok) return;
   await store.keepHistory(state, 'restore');
-  state = { ...parsed.state, updatedAt: state.updatedAt };
+  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, updatedAt: state.updatedAt };
   await persist();
   toast('バックアップから復元しました');
   renderSettings();

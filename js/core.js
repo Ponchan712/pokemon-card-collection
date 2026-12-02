@@ -18,10 +18,11 @@ export const MAX_COUNT = 9999;
 /**
  * 保存データ
  * counts[カード管理ID] = 所持枚数（記録がなければ 0枚＝未所持）
+ * prices[カード管理ID] = 利用者が確認した買取価格の記録（Ver.1.7.0。なくてもよい）
  * カード一覧にないIDの所持情報も消さずに残す（集計対象外）。シリーズの入れ替えや更新で一時的に一覧から外れても失わない。
  */
 export function emptyState() {
-  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {} };
+  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {} };
 }
 
 // ---------- カード一覧 ----------
@@ -198,6 +199,147 @@ export function clearOwned(state, catalog, seriesCode = null) {
   return { ...state, counts };
 }
 
+// ---------- 買取相場（Ver.1.7.0） ----------
+//
+// 価格の記録：{ p: 円（0以上の整数。0円は「買取0円」で、未取得とは別）, at: 確認・取得日時（ISO）, src: 取得元 }
+//  - 端末の記録：state.prices[カード管理ID] = [記録…]（利用者が自分で確認した買取価格）
+//  - 公開の相場データ：feed = { source, basis: '買取', fetchedAt, cards: { カード管理ID: [{ p, at }] } }
+//    （許諾のある取得元からの取得データ。アプリ本体とは別ファイル data/prices.json）
+// 推測で価格を作らない：記録のないカードは「相場未取得」（null）
+
+export const PRICE_MAX = 99999999;
+const SRC_MAX = 40;
+
+/** 価格の入力を確かめる。0〜PRICE_MAX の整数（円）。「¥1,800」「１８００円」も可。それ以外は null */
+export function parsePrice(text) {
+  const s = String(text ?? '').normalize('NFKC').trim().replace(/^[¥￥]\s*/, '').replace(/\s*円$/, '');
+  if (!/^\d{1,3}(,\d{3})+$|^\d{1,8}$/.test(s)) return null;
+  const n = parseInt(s.replace(/,/g, ''), 10);
+  return n <= PRICE_MAX ? n : null;
+}
+
+/** 価格の記録1件を確かめる（不正なら null） */
+export function cleanPriceRecord(r, src = undefined) {
+  if (!r || typeof r !== 'object') return null;
+  const s = src ?? r.src;
+  if (!Number.isInteger(r.p) || r.p < 0 || r.p > PRICE_MAX) return null;
+  if (typeof r.at !== 'string' || Number.isNaN(Date.parse(r.at))) return null;
+  if (typeof s !== 'string' || !s.trim() || s.length > SRC_MAX) return null;
+  return { p: r.p, at: new Date(r.at).toISOString(), src: s.trim() };
+}
+
+/** 端末の価格記録を整える（不正な記録は捨てる・日時順） */
+export function cleanPrices(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [id, list] of Object.entries(raw)) {
+    if (!CARD_ID_RE.test(id) || !Array.isArray(list)) continue;
+    const ok = list.map((r) => cleanPriceRecord(r)).filter(Boolean).sort((a, b) => a.at.localeCompare(b.at));
+    if (ok.length) out[id] = ok;
+  }
+  return out;
+}
+
+/** 価格を記録する（不正な値は Error） */
+export function addPrice(state, id, rec) {
+  if (typeof id !== 'string' || !CARD_ID_RE.test(id)) throw new Error('カード管理IDが正しくありません。');
+  const r = cleanPriceRecord(rec);
+  if (!r) throw new Error(`価格は 0〜${PRICE_MAX.toLocaleString('ja-JP')} 円の整数、取得元は${SRC_MAX}文字以内で入力してください。`);
+  const prices = { ...(state.prices ?? {}) };
+  prices[id] = [...(prices[id] ?? []), r].sort((a, b) => a.at.localeCompare(b.at));
+  return { ...state, prices };
+}
+
+/** 端末の価格記録を1件消す（at と src が一致するもの） */
+export function removePrice(state, id, at, src) {
+  const prices = { ...(state.prices ?? {}) };
+  const list = (prices[id] ?? []).filter((r) => !(r.at === at && r.src === src));
+  if (list.length) prices[id] = list;
+  else delete prices[id];
+  return { ...state, prices };
+}
+
+/**
+ * 公開の相場データを確かめる。形が正しくなければ Error（壊れたデータで前回の価格を上書きしない）。
+ * basis は '買取' だけを受け付ける（販売価格・出品価格・取引価格を買取価格として扱わない）
+ */
+export function parseFeed(raw, catalog) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('相場データの形式が正しくありません。');
+  if (raw.app !== APP_ID) throw new Error('このアプリの相場データではありません。');
+  if (raw.basis !== '買取') throw new Error('買取価格の相場データではありません。');
+  if (typeof raw.source !== 'string' || !raw.source.trim() || raw.source.length > SRC_MAX) throw new Error('相場データの取得元が分かりません。');
+  if (typeof raw.fetchedAt !== 'string' || Number.isNaN(Date.parse(raw.fetchedAt))) throw new Error('相場データの取得日時が分かりません。');
+  if (!raw.cards || typeof raw.cards !== 'object' || Array.isArray(raw.cards)) throw new Error('相場データの中身がありません。');
+  const cards = {};
+  for (const [id, list] of Object.entries(raw.cards)) {
+    if (!catalog.byId.has(id)) continue; // カード一覧にないIDの価格は使わない（別のカードに流用しない）
+    if (!Array.isArray(list)) throw new Error(`相場データが壊れています（${id.slice(0, 20)}）。`);
+    const ok = list.map((r) => cleanPriceRecord(r, raw.source)).filter(Boolean).sort((a, b) => a.at.localeCompare(b.at));
+    if (ok.length !== list.length) throw new Error(`相場データが壊れています（${id.slice(0, 20)} の価格）。`);
+    if (ok.length) cards[id] = ok;
+  }
+  return { app: APP_ID, source: raw.source.trim(), basis: '買取', url: typeof raw.url === 'string' ? raw.url : null, fetchedAt: new Date(raw.fetchedAt).toISOString(), cards };
+}
+
+/** カードの価格履歴（端末の記録＋公開の相場データ。日時順） */
+export function priceHistory(state, feed, id) {
+  return [...(state.prices?.[id] ?? []), ...(feed?.cards?.[id] ?? [])].sort((a, b) => a.at.localeCompare(b.at));
+}
+
+/**
+ * カードの最新の買取価格と、同じ取得元の前回価格との比較。
+ * 記録がなければ null（「相場未取得」。0円とは別）
+ * diff：上昇はプラス・下落はマイナス・同じは0、前回がなければ null（比較対象なし）
+ */
+export function priceInfo(state, feed, id) {
+  const hist = priceHistory(state, feed, id);
+  if (!hist.length) return null;
+  const latest = hist[hist.length - 1];
+  const same = hist.filter((r) => r.src === latest.src);
+  const prev = same.length > 1 ? same[same.length - 2] : null;
+  const diff = prev ? latest.p - prev.p : null;
+  const pctChange = prev && prev.p > 0 ? Math.round((diff / prev.p) * 1000) / 10 : null;
+  return { ...latest, prev, diff, pctChange, count: hist.length };
+}
+
+/**
+ * 参考評価額（買取価格ベース）。価格未取得のカードは0円として数えず、別に数を出す。
+ * total：各カードの所持枚数×買取価格の合計／collection：所持カード1枚分ずつの合計／dupes：2枚目以降×買取価格の合計
+ */
+export function valueStats(state, feed, cards) {
+  let total = 0, collection = 0, dupes = 0, priced = 0, ownedPriced = 0, unpricedTypes = 0, unpricedCopies = 0;
+  for (const c of cards) {
+    const n = countOf(state, c.id);
+    const pi = priceInfo(state, feed, c.id);
+    if (pi) priced++;
+    if (n < 1) continue;
+    if (pi) {
+      ownedPriced++;
+      total += n * pi.p;
+      collection += pi.p;
+      dupes += (n - 1) * pi.p;
+    } else {
+      unpricedTypes++;
+      unpricedCopies += n;
+    }
+  }
+  return { total, collection, dupes, priced, cards: cards.length, coverage: rateOf(priced, cards.length), ownedPriced, unpricedTypes, unpricedCopies, partial: unpricedTypes > 0 };
+}
+
+/**
+ * 並べ替え。'number'：カード番号順（元の並び）／'high'：買取価格が高い順／'low'：安い順。
+ * 価格未取得のカードはどちらの価格順でも末尾（元の並びのまま）
+ */
+export function sortCards(cards, state, feed, mode = 'number') {
+  if (mode !== 'high' && mode !== 'low') return cards;
+  const withP = cards.map((c, i) => ({ c, i, p: priceInfo(state, feed, c.id)?.p ?? null }));
+  const sign = mode === 'high' ? -1 : 1;
+  return withP.sort((a, b) => {
+    if (a.p === null || b.p === null) return (a.p === null) - (b.p === null) || a.i - b.i;
+    return sign * (a.p - b.p) || a.i - b.i;
+  }).map((x) => x.c);
+}
+
 // ---------- バックアップ ----------
 
 /** 所持枚数を ID 順に並べたもの（1枚以上だけ） */
@@ -220,6 +362,7 @@ export function exportBackup(state, catalog) {
         series: catalog.series.map((s) => ({ code: s.code, ...seriesStats(state, s) })),
       },
       counts: sortedCounts(state),
+      ...(Object.keys(state.prices ?? {}).length ? { prices: state.prices } : {}),
     },
     null,
     1,
@@ -282,7 +425,15 @@ export function parseBackup(text, catalog) {
   if (!Number.isInteger(raw.version) || raw.version < 1) throw new Error('バックアップの形式が分かりません。');
   if (raw.version > FORMAT_VERSION) throw new Error('新しい版のアプリで作られたバックアップです。アプリを更新してから読み込んでください。');
   const counts = raw.version === 1 ? countsFromV1(raw.owned) : countsFromV2(raw.counts);
-  const state = { ...emptyState(), counts };
+  // 買取価格の記録（Ver.1.7.0 から。なければ null＝端末の記録をそのまま残す）。1件でも不正なら全体を読み込まない
+  let prices = null;
+  if (raw.prices !== undefined) {
+    if (!raw.prices || typeof raw.prices !== 'object' || Array.isArray(raw.prices)) throw new Error('バックアップの中身が壊れています（買取価格の記録）。');
+    prices = cleanPrices(raw.prices);
+    const n = (o) => Object.values(o).reduce((a, l) => a + (Array.isArray(l) ? l.length : 0), 0);
+    if (n(prices) !== n(raw.prices) || Object.keys(prices).length !== Object.keys(raw.prices).length) throw new Error('バックアップの中身が壊れています（買取価格の記録に正しくない値があります）。');
+  }
+  const state = { ...emptyState(), counts, prices: prices ?? {} };
   const ids = Object.keys(counts);
   const known = ids.filter((id) => catalog.byId.has(id));
   return {
@@ -294,6 +445,8 @@ export function parseBackup(text, catalog) {
     copies: known.reduce((n, id) => n + counts[id], 0),
     dupes: known.reduce((n, id) => n + counts[id] - 1, 0),
     exportedAt: typeof raw.exportedAt === 'string' ? raw.exportedAt : null,
+    prices,
+    priceCount: prices ? Object.values(prices).reduce((a, l) => a + l.length, 0) : 0,
   };
 }
 
@@ -307,7 +460,7 @@ export function upgradeState(raw) {
     if (!raw.counts || typeof raw.counts !== 'object' || Array.isArray(raw.counts)) return null;
     const counts = {};
     for (const [k, v] of Object.entries(raw.counts)) if (CARD_ID_RE.test(k) && Number.isInteger(v) && v > 0 && v <= MAX_COUNT) counts[k] = v;
-    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts };
+    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices) };
   }
   if (raw.version > FORMAT_VERSION) return null; // 新しい版のデータは読まない（壊さない）
   if (!raw.owned || typeof raw.owned !== 'object' || Array.isArray(raw.owned)) return null;
@@ -331,7 +484,7 @@ export function pickState(cands) {
   if (!v2) return top;
   const counts = {};
   for (const id of Object.keys(top.counts)) counts[id] = Math.max(1, countOf(v2, id));
-  return { ...top, counts };
+  return { ...top, counts, prices: v2.prices ?? {} };
 }
 
 /** 端末に保存する形。古い版（Ver.1.5.1まで）の画面でも所持・未所持が読めるよう owned も書く */
@@ -466,6 +619,27 @@ export class Store {
     if (!idb && !ls) throw new Error('この端末に保存できませんでした。');
     const { owned, ...mem } = s;
     return { state: mem, idb, ls };
+  }
+
+  /** 最後に正常に取得した公開の相場データ（なければ null）。取得に失敗しても消さない */
+  async loadFeed() {
+    const a = await this._get('feed');
+    if (a) return a;
+    try {
+      return JSON.parse(localStorage.getItem(this.name + '__feed') ?? 'null');
+    } catch {
+      return null;
+    }
+  }
+
+  async saveFeed(feed) {
+    const idb = await this._put('feed', feed);
+    let ls = false;
+    try {
+      localStorage.setItem(this.name + '__feed', JSON.stringify(feed));
+      ls = true;
+    } catch {}
+    return idb || ls;
   }
 
   /** 復元・全解除の直前のデータを最大5件残す */
