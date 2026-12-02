@@ -3,7 +3,7 @@
 // - カード画像・パッケージ画像：保存済みならそれを使う（cache-first）。画像キャッシュは版をまたいで残す
 // - 所持データは IndexedDB/localStorage にあり、ここでは扱わない（キャッシュ削除・更新でも消えない）
 // - 買取相場データ（data/prices.json）はアプリ本体と別：ここでは保存せず、アプリが最後に正常取得したものを端末内（IndexedDB）に残す
-const VERSION = 'v1.7.1';
+const VERSION = 'v1.7.2';
 const APP_CACHE = `pcc-app-${VERSION}`;
 const IMAGE_CACHE = 'pcc-images';
 const CORE = [
@@ -47,7 +47,7 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin) return;
-  if (url.pathname.endsWith('/data/prices.json')) return; // 相場データは毎回サーバーへ（アプリ本体の版とは別に更新）
+  if (url.pathname.endsWith('/data/prices.json') || url.pathname.endsWith('/data/prices.enc')) return; // 相場データは毎回サーバーへ（アプリ本体の版とは別に更新）
   if (url.pathname.includes('/images/')) event.respondWith(cacheFirst(req));
   else if (ICON_RE.test(url.pathname)) event.respondWith(customIconOr(req, url));
   else event.respondWith(networkFirst(req));

@@ -278,7 +278,65 @@ export function parseFeed(raw, catalog) {
     if (ok.length !== list.length) throw new Error(`相場データが壊れています（${id.slice(0, 20)} の価格）。`);
     if (ok.length) cards[id] = ok;
   }
-  return { app: APP_ID, source: raw.source.trim(), basis: '買取', url: typeof raw.url === 'string' ? raw.url : null, fetchedAt: new Date(raw.fetchedAt).toISOString(), cards };
+  return { app: APP_ID, source: raw.source.trim(), basis: '買取', url: typeof raw.url === 'string' ? raw.url : null, fetchedAt: new Date(raw.fetchedAt).toISOString(), checkedAt: typeof raw.checkedAt === 'string' && !Number.isNaN(Date.parse(raw.checkedAt)) ? new Date(raw.checkedAt).toISOString() : null, cards };
+}
+
+// ---------- 相場データの暗号化（Ver.1.7.2） ----------
+// 相場データは取得元の許可なく公開しないため、圧縮（gzip）してから AES-256-GCM で暗号化したものだけを置く。
+// 鍵は合言葉（24文字）から PBKDF2-SHA256 で作る。合言葉はアプリのコードにも公開リポジトリにも入れない
+// （GitHub の Secrets と、利用者の端末の中だけ）。ブラウザ（Web Crypto）と Node.js の両方で動く。
+
+const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 見間違えやすい I・O・0・1 を除いた32文字（1文字5ビット）
+const KDF_ITER = 150000;
+const b64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode(...u8.subarray(i, i + 32768)); return btoa(s); };
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+/** 合言葉の入力をそろえる（全角・小文字・空白・ハイフンの違いを無視）。形が違えば null */
+export function normalizePassphrase(text) {
+  const s = String(text ?? '').normalize('NFKC').toUpperCase().replace(/[\s\-‐－ー_]/g, '');
+  return s.length === 24 && [...s].every((ch) => KEY_ALPHABET.includes(ch)) ? s : null;
+}
+
+/** 新しい合言葉（24文字＝120ビット。4文字ずつハイフン区切り） */
+export function generatePassphrase() {
+  const r = crypto.getRandomValues(new Uint8Array(24));
+  return [...r].map((x) => KEY_ALPHABET[x % 32]).join('').match(/.{4}/g).join('-');
+}
+
+async function deriveKey(pass, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: KDF_ITER }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+async function gzip(bytes, mode) {
+  const stream = new Blob([bytes]).stream().pipeThrough(mode === 'in' ? new CompressionStream('gzip') : new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/** 相場データを暗号化する（合言葉の形が正しくなければ Error） */
+export async function encryptFeed(feed, passphrase) {
+  const pass = normalizePassphrase(passphrase);
+  if (!pass) throw new Error('合言葉の形が正しくありません。');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(pass, salt);
+  const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, await gzip(new TextEncoder().encode(JSON.stringify(feed)), 'in')));
+  return { app: APP_ID, kind: 'prices-enc', v: 1, kdf: { name: 'PBKDF2', hash: 'SHA-256', iter: KDF_ITER }, salt: b64(salt), iv: b64(iv), data: b64(data) };
+}
+
+/** 暗号化された相場データを復号する。合言葉が違う・壊れているときは Error（中身は返さない） */
+export async function decryptFeed(env, passphrase) {
+  if (!env || env.app !== APP_ID || env.kind !== 'prices-enc' || env.v !== 1) throw new Error('暗号化された相場データの形式が正しくありません。');
+  const pass = normalizePassphrase(passphrase);
+  if (!pass) throw new Error('合言葉の形が正しくありません（24文字）。');
+  let plain;
+  try {
+    const key = await deriveKey(pass, unb64(env.salt));
+    plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(env.iv) }, key, unb64(env.data)));
+  } catch {
+    throw new Error('合言葉が違うか、相場データが壊れています。');
+  }
+  return JSON.parse(new TextDecoder().decode(await gzip(plain, 'out')));
 }
 
 /** カードの価格履歴（端末の記録＋公開の相場データ。日時順） */
@@ -619,6 +677,27 @@ export class Store {
     if (!idb && !ls) throw new Error('この端末に保存できませんでした。');
     const { owned, ...mem } = s;
     return { state: mem, idb, ls };
+  }
+
+  /** 相場データの合言葉（この端末だけに保存。サーバーには送らない） */
+  async loadPriceKey() {
+    let k = await this._get('priceKey');
+    if (!k) { try { k = localStorage.getItem(this.name + '__pricekey'); } catch {} }
+    return normalizePassphrase(k);
+  }
+
+  async savePriceKey(key) {
+    const k = normalizePassphrase(key);
+    if (!k) throw new Error('合言葉の形が正しくありません（24文字）。');
+    const idb = await this._put('priceKey', k);
+    let ls = false;
+    try { localStorage.setItem(this.name + '__pricekey', k); ls = true; } catch {}
+    if (!idb && !ls) throw new Error('この端末に保存できませんでした。');
+  }
+
+  async clearPriceKey() {
+    await this._put('priceKey', null);
+    try { localStorage.removeItem(this.name + '__pricekey'); } catch {}
   }
 
   /** 最後に正常に取得した公開の相場データ（なければ null）。取得に失敗しても消さない */

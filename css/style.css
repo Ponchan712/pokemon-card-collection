@@ -360,3 +360,5 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .fld { display: grid; gap: 4px; font-size: 14px; font-weight: 700; margin: 8px 0; }
 .fld input { min-height: 44px; font-size: 16px; border: 1.5px solid var(--border); border-radius: 10px; padding: 6px 10px; font-weight: 400; }
 .warnline { color: var(--danger); font-weight: 700; }
+.keybox { border: 2px solid var(--yellow); background: var(--yellow-soft); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+.keybox input { text-transform: uppercase; letter-spacing: .05em; font-family: ui-monospace, Menlo, Consolas, monospace; }

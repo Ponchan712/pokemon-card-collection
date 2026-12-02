@@ -3,9 +3,10 @@ import {
   Store, emptyState, prepareCatalog, totals, seriesStats, countOf, setCount, parseCount, clearOwned,
   filterCards, raritiesOf, rarityStats, allCards, exportBackup, parseBackup, orphanIds, MAX_COUNT,
   priceInfo, priceHistory, valueStats, sortCards, parsePrice, addPrice, removePrice, parseFeed,
+  decryptFeed, normalizePassphrase,
 } from './core.js';
 
-export const APP_VERSION = '1.7.1';
+export const APP_VERSION = '1.7.2';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -309,6 +310,7 @@ async function boot() {
     else setTimeout(() => toast('所持データの移行を保存できませんでした（元のデータはそのまま残しています）', true), 300);
   }
   await applyCustomIcon();
+  hasPriceKey = !!(await store.loadPriceKey());
   // 最後に正常取得した公開の相場データ（端末内）。壊れていれば使わない
   try {
     const saved = await store.loadFeed();
@@ -326,11 +328,48 @@ async function boot() {
 
 // ---------- 買取相場 ----------
 
+/** この端末に自動更新の合言葉があるか */
+let hasPriceKey = false;
+
+/** 合言葉の初回設定：形を確かめ、実際に相場データを復号できたときだけ保存する */
+async function setPriceKey() {
+  const $in = document.getElementById('pricekey');
+  const $err = document.getElementById('pricekeyerr');
+  const fail = (m) => { $err.textContent = m; $err.classList.remove('hidden'); };
+  const key = normalizePassphrase($in.value);
+  if (!key) return fail('合言葉は24文字です（ハイフン・空白はあってもなくても構いません）。');
+  const btn = document.getElementById('pricekeyset');
+  btn.disabled = true;
+  try {
+    const r = await fetch(`${ENC_URL}?t=${Date.now()}`, { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status === 404 ? '相場データがまだありません。時間をおいてもう一度お試しください。' : `相場データを取得できませんでした（${r.status}）。`);
+    parseFeed(await decryptFeed(await r.json(), key), catalog); // 合言葉が違えばここで止まる
+    await store.savePriceKey(key);
+  } catch (e) {
+    btn.disabled = false;
+    return fail(e.message);
+  }
+  hasPriceKey = true;
+  toast('自動更新を設定しました');
+  await refreshFeed();
+  renderSettings();
+}
+
+async function clearPriceKey() {
+  const ok = await confirmDialog({ title: '合言葉を削除しますか？', body: '<p>この端末では相場の自動更新が止まります。取得済みの相場・価格履歴・所持枚数はそのまま残ります。</p>', ok: '削除する', danger: true });
+  if (!ok) return;
+  await store.clearPriceKey();
+  hasPriceKey = false;
+  renderSettings();
+}
+
 /** 公開の相場データ（許諾のある取得元から取得したもの。アプリ本体とは別ファイル）。なければ null */
 let feed = null;
 /** 公開の相場データの確認状況：idle｜loading｜ok｜none（公開データなし）｜error */
 let feedStatus = { state: 'idle', msg: '', checkedAt: null };
 const FEED_URL = 'data/prices.json';
+/** 暗号化した相場データ（GitHub Actions が毎日更新。合言葉がないと読めない） */
+const ENC_URL = 'data/prices.enc';
 
 /**
  * 公開の相場データを取りに行く。取得や確認に失敗しても、最後に正常取得したデータは消さない。
@@ -343,18 +382,29 @@ async function refreshFeed(manual = false) {
   let next = feedStatus;
   try {
     if (!navigator.onLine) throw Object.assign(new Error('オフラインのため取得できません'), { offline: true });
+    // ① 暗号化された相場データ（GitHub Actions が毎日更新）：この端末に合言葉があるときだけ復号できる
+    // ② data/prices.json（PC の個人用：ローカルのサーバーだけにある）
+    const got = [];
+    let encMissing = false;
+    const key = await store.loadPriceKey();
+    if (key) {
+      const r = await fetch(`${ENC_URL}?t=${Date.now()}`, { cache: 'no-store' });
+      if (r.status === 404) encMissing = true;
+      else if (!r.ok) throw new Error(`相場データを取得できませんでした（${r.status}）`);
+      else got.push(parseFeed(await decryptFeed(await r.json(), key), catalog));
+    }
     const res = await fetch(`${FEED_URL}?t=${Date.now()}`, { cache: 'no-store' });
-    if (res.status === 404) {
-      next = { state: 'none', msg: '公開の買取相場データはまだありません', checkedAt: new Date().toISOString() };
-    } else if (!res.ok) {
-      throw new Error(`相場データを取得できませんでした（${res.status}）`);
+    if (res.ok) got.push(parseFeed(await res.json(), catalog));
+    else if (res.status !== 404) throw new Error(`相場データを取得できませんでした（${res.status}）`);
+    if (!got.length) {
+      next = { state: 'none', msg: key ? (encMissing ? '自動更新の相場データがまだありません' : '相場データがありません') : '自動更新の合言葉がこの端末に設定されていません', checkedAt: new Date().toISOString() };
     } else {
-      const f = parseFeed(await res.json(), catalog);
-      if (!feed || f.fetchedAt >= feed.fetchedAt) {
-        const changed = !feed || f.fetchedAt !== feed.fetchedAt;
+      const f = got.sort((a, b) => a.fetchedAt.localeCompare(b.fetchedAt)).at(-1);
+      // 新しいデータだけ使う。同じ記録日でも取得し直した（checkedAt が新しい）ものは入れ替える（価格が後から載ったカードも反映）
+      if (!feed || f.fetchedAt > feed.fetchedAt || (f.fetchedAt === feed.fetchedAt && (f.checkedAt ?? '') > (feed.checkedAt ?? ''))) {
         feed = f;
-        if (changed) await store.saveFeed(f);
-        if (changed) redrawPrices();
+        await store.saveFeed(f);
+        redrawPrices();
       }
       next = { state: 'ok', msg: '', checkedAt: new Date().toISOString() };
     }
@@ -405,6 +455,8 @@ async function importPriceFile(e) {
   redrawPrices();
 }
 
+/** 日付だけ（取得元の記録日） */
+const dd = (iso) => (iso ? new Date(iso).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo' }) : '');
 const dt = (iso) => (iso ? new Date(iso).toLocaleString('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 const yen = (n) => `¥${fmt(n)}`;
 
@@ -455,10 +507,10 @@ function drawFeedState() {
 
 function feedStateHtml() {
   const last = feed
-    ? `<span class="ok">✓ 最新取得相場：${esc(feed.source)}（買取価格）・${esc(dt(feed.fetchedAt))} 取得・${fmt(Object.keys(feed.cards).length)} 種類</span>`
-    : '公開の買取相場データ：なし';
+    ? `<span class="ok">✓ 最新取得相場：${esc(feed.source)}（買取価格）・${esc(dd(feed.fetchedAt))} の記録${feed.checkedAt ? `（${esc(dt(feed.checkedAt))} 取得）` : ''}・${fmt(Object.keys(feed.cards).length)} 種類</span>`
+    : '買取相場データ：なし';
   const st = feedStatus.state === 'loading' ? '<br>最新相場を確認中…'
-    : feedStatus.state === 'error' ? `<br><span class="warnline">${esc(feedStatus.msg)}。${feed ? '前回取得した価格をそのまま表示しています。' : ''}</span>`
+    : feedStatus.state === 'error' ? `<br><span class="warnline">${esc(feedStatus.msg.replace(/。$/, ''))}。${feed ? '前回取得した価格をそのまま表示しています。' : ''}</span>`
       : feedStatus.state === 'none' ? `<br>${esc(feedStatus.msg)}（${esc(dt(feedStatus.checkedAt))} 確認）` : feedStatus.checkedAt ? `<br>${esc(dt(feedStatus.checkedAt))} に確認` : '';
   return `${last}${st}`;
 }
@@ -585,7 +637,7 @@ function assetHtml() {
   const v = valueStats(state, feed, allCards(catalog));
   const own = Object.values(state.prices ?? {}).reduce((n, l) => n + l.length, 0);
   const off = !navigator.onLine;
-  const src = feed ? `最新取得相場：${esc(feed.source)}・${esc(dt(feed.fetchedAt))} 取得（リアルタイム価格ではありません）` : '公開の買取相場データはまだありません。';
+  const src = feed ? `最新取得相場：${esc(feed.source)}・${esc(dd(feed.fetchedAt))} の記録${feed.checkedAt ? `（${esc(dt(feed.checkedAt))} 取得）` : ''}。毎日自動更新（リアルタイム価格ではありません）。` : (imageMode === 'import' && !hasPriceKey ? '<b data-test="asset-setup">初回設定：</b>「保存・設定」で自動更新の合言葉を入力すると、毎日の買取相場が自動で反映されます。' : '買取相場データはまだありません。');
   return `<section class="panel asset" data-test="asset" aria-label="コレクションの参考資産額">
     <h2>コレクションの参考資産額（買取価格）</h2>
     <div class="abig" data-test="asset-total">${v.ownedPriced ? yen(v.total) : '－'}</div>
@@ -903,7 +955,7 @@ function vpriceHtml(c) {
   const mine = state.prices?.[c.id] ?? [];
   return `<section class="vprice" data-test="vprice">
     <div class="vp1"><span class="pl">買取相場</span><b class="pv" data-test="vprice-value">${pi ? yen(pi.p) : '相場未取得'}</b>${pi ? changeHtml(pi, true) : ''}</div>
-    ${pi ? `<p class="note" data-test="vprice-src">取得元：${esc(pi.src)}・${esc(dt(pi.at))}${feed && pi.src === feed.source ? ' 取得（最新取得相場。リアルタイム価格ではありません）' : ' に確認（自分で記録した価格）'}${pi.prev ? `<br>前回（同じ取得元）：${yen(pi.prev.p)}・${esc(dt(pi.prev.at))}` : ''}</p>` : '<p class="note">このカードの買取価格はまだ記録・取得されていません（0円とは別です）。</p>'}
+    ${pi ? `<p class="note" data-test="vprice-src">取得元：${esc(pi.src)}・${feed && pi.src === feed.source ? `${esc(dd(pi.at))} の記録（最新取得相場。リアルタイム価格ではありません）` : `${esc(dt(pi.at))} に確認（自分で記録した価格）`}${pi.prev ? `<br>前回（同じ取得元）：${yen(pi.prev.p)}・${esc(feed && pi.src === feed.source ? dd(pi.prev.at) : dt(pi.prev.at))}` : ''}</p>` : '<p class="note">このカードの買取価格はまだ記録・取得されていません（0円とは別です）。</p>'}
     <p class="vev" data-test="vprice-eval">評価額（${n}枚 × 買取価格）<b>${pi ? yen(n * pi.p) : '－'}</b></p>
     <div class="seg vperiod" role="group" aria-label="グラフの期間">${PERIODS.map(([p, l]) => `<button type="button" data-v="period" data-p="${p}" aria-pressed="${chartPeriod === p}">${l}</button>`).join('')}</div>
     ${chartHtml(hist, chartPeriod)}
@@ -1070,16 +1122,25 @@ function renderSettings() {
   $main.innerHTML = `
     ${packSection}
     <section class="panel" data-test="prices">
-      <h2>買取相場</h2>
-      <div class="btns"><button class="btn primary wide" id="pricefetch">最新相場を取得</button>
-        <label class="btn wide" for="pricefile" data-test="pricefile-btn">相場ファイルを取り込む</label>
-        <input type="file" id="pricefile" accept="application/json,.json" class="sr"></div>
+      <h2>買取相場（毎日自動更新）</h2>
+      ${hasPriceKey
+        ? '<p class="progress-line" data-test="autokey"><span class="ok">✓ 自動更新：設定済み（この端末）</span><br>アプリを開くたびに、毎日クラウドで取得した最新の買取相場を自動で反映します。</p>'
+        : `<div class="keybox" data-test="keysetup"><p><b>初回だけ</b>：自動更新の合言葉（24文字）を入力してください。以後は何も操作しなくても、アプリを開くたびに最新の買取相場が反映されます。${isIOS() && !isStandalone() ? '<br><b>iPhoneでは、ホーム画面に追加したアプリの中で入力してください</b>（Safariとは保存場所が別です）。' : ''}</p>
+          <label class="fld">合言葉<input type="text" id="pricekey" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"></label>
+          <p class="warn hidden" id="pricekeyerr" role="alert"></p>
+          <div class="btns"><button class="btn primary wide" id="pricekeyset">設定する</button></div></div>`}
       <p id="pricestate" class="progress-line">${feedStateHtml()}</p>
       <div class="bar"><span id="pricebar" style="width:100%"></span></div>
       <p class="note">買取相場は<b>買取価格</b>（お店がカードを買い取る価格）だけを使います。販売価格・出品価格・取引価格は使いません。価格のないカードは「相場未取得」と表示し、0円としては数えません。</p>
-      <p class="note">「相場ファイルを取り込む」：PCで作った相場ファイル（ポケモンカード相場.json）を選ぶと、この端末に取り込みます。取り込んだ相場は自分で使うためだけのもので、ほかの人に渡したり公開したりしないでください。</p>
-      <p class="note">「最新相場を取得」は、このアプリのサイトで配信している相場データを確認します（現在、配信している相場データはありません）。取得や取り込みに失敗したときは、前回の価格をそのまま使います。</p>
+      <p class="note">相場はクラウド（GitHub Actions）が毎日取得し、<b>暗号化</b>してこのアプリのサイトに置いています。合言葉を入力した端末だけが読めます（合言葉はこの端末の中だけに保存し、送信しません）。取得できなかったときは前回の価格をそのまま使います。</p>
       <p class="note">カードの拡大画面の「買取価格を記録する」で、お店で確認した買取価格をこの端末に記録できます（記録 <b data-test="own-prices">${Object.values(state.prices ?? {}).reduce((n, l) => n + l.length, 0)}</b> 件）。記録はバックアップに含まれます。</p>
+      <details class="more"><summary>そのほかの方法</summary>
+        <div class="btns"><button class="btn" id="pricefetch">今すぐ最新相場を確認</button>
+          <label class="btn" for="pricefile" data-test="pricefile-btn">相場ファイルを取り込む</label>
+          <input type="file" id="pricefile" accept="application/json,.json" class="sr">
+          ${hasPriceKey ? '<button class="btn danger" id="pricekeyclear">この端末の合言葉を削除</button>' : ''}</div>
+        <p class="note">ふだんは操作不要です（アプリを開いたとき・開いている間は1時間ごとに自動で確認します）。「相場ファイルを取り込む」はPCで作った相場ファイル（ポケモンカード相場.json）を使う場合だけ。</p>
+      </details>
     </section>
     <section class="panel">
       <h2>バックアップ</h2>
@@ -1140,6 +1201,8 @@ function renderSettings() {
   $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
   $main.querySelector('#pricefetch').addEventListener('click', () => refreshFeed(true));
   $main.querySelector('#pricefile').addEventListener('change', importPriceFile);
+  $main.querySelector('#pricekeyset')?.addEventListener('click', setPriceKey);
+  $main.querySelector('#pricekeyclear')?.addEventListener('click', clearPriceKey);
   $main.querySelector('#update').addEventListener('click', doUpdate);
   refreshOfflineState();
 }

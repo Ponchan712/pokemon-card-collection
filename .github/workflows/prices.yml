@@ -1,0 +1,38 @@
+# 買取相場の自動更新（無料の GitHub Actions）
+# 1日2回、pokemoncard151.com の4ページから買取平均を読み、暗号化した data/prices.enc を更新する。
+# 読める形の価格はリポジトリにもサイトにも置かない。合言葉は Secrets の PRICES_KEY だけ。
+name: 買取相場の自動更新
+on:
+  schedule:
+    - cron: '20 21 * * *' # 毎日 6:20（日本時間）
+    - cron: '20 9 * * *'  # 毎日 18:20（日本時間）
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: prices
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 買取相場を取得して暗号化
+        env:
+          PRICES_KEY: ${{ secrets.PRICES_KEY }}
+        run: node scripts/update-prices.mjs
+      - name: 変わっていれば保存
+        run: |
+          if git diff --quiet -- data/prices.enc && git ls-files --error-unmatch data/prices.enc >/dev/null 2>&1; then
+            echo "変更なし"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/prices.enc
+          git commit -m "買取相場の自動更新"
+          git push
