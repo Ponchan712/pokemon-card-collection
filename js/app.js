@@ -5,7 +5,7 @@ import {
   priceInfo, priceHistory, valueStats, sortCards, parsePrice, addPrice, removePrice, parseFeed,
 } from './core.js';
 
-export const APP_VERSION = '1.7.0';
+export const APP_VERSION = '1.7.1';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -368,6 +368,41 @@ async function refreshFeed(manual = false) {
     else if (next.state === 'none') toast('公開の買取相場データはまだありません');
     else toast(`${next.msg}（前回の価格はそのまま表示します）`, true);
   }
+}
+
+/**
+ * 相場ファイル（PCで作った個人用の控え）を取り込む。中身を確かめてから、今の相場より新しいときだけ置き換える
+ * （古いファイルで最新の価格を上書きしない）。所持枚数・画像・自分で記録した価格は変えない
+ */
+async function importPriceFile(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  let f;
+  try {
+    if (file.size > 20 * 1024 * 1024) throw new Error('ファイルが大きすぎます。');
+    f = parseFeed(JSON.parse(await file.text()), catalog);
+  } catch (err) {
+    await confirmDialog({ title: '取り込めません', body: `<p class="warn">${esc(err instanceof SyntaxError ? '相場ファイルとして読み込めませんでした。' : err.message)}</p><p class="note">今の相場はそのまま残しています。</p>`, ok: '閉じる', cancel: false });
+    return;
+  }
+  const n = Object.keys(f.cards).length;
+  if (feed && f.fetchedAt < feed.fetchedAt) {
+    await confirmDialog({ title: '古い相場ファイルです', body: `<p class="warn">このファイル（${esc(dt(f.fetchedAt))} 取得）は、今の相場（${esc(dt(feed.fetchedAt))} 取得）より古いため取り込みません。</p>`, ok: '閉じる', cancel: false });
+    return;
+  }
+  const ok = await confirmDialog({
+    title: '相場ファイルを取り込みますか？',
+    body: `<p>取得元：<b>${esc(f.source)}</b>（買取価格）<br>取得日：${esc(dt(f.fetchedAt))}<br>価格のあるカード：<b data-test="pf-count">${n}</b> / ${catalog.series.reduce((a, s) => a + s.cards.length, 0)} 種類</p>
+      <p class="note">取り込むと、今の相場データと置き換わります。所持枚数・画像・自分で記録した価格は変わりません。</p>`,
+    ok: '取り込む',
+  });
+  if (!ok) return;
+  feed = f;
+  await store.saveFeed(f);
+  feedStatus = { state: 'ok', msg: '', checkedAt: new Date().toISOString() };
+  toast(`相場を取り込みました（${n} 種類）`);
+  redrawPrices();
 }
 
 const dt = (iso) => (iso ? new Date(iso).toLocaleString('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
@@ -1036,11 +1071,14 @@ function renderSettings() {
     ${packSection}
     <section class="panel" data-test="prices">
       <h2>買取相場</h2>
-      <div class="btns"><button class="btn primary wide" id="pricefetch">最新相場を取得</button></div>
+      <div class="btns"><button class="btn primary wide" id="pricefetch">最新相場を取得</button>
+        <label class="btn wide" for="pricefile" data-test="pricefile-btn">相場ファイルを取り込む</label>
+        <input type="file" id="pricefile" accept="application/json,.json" class="sr"></div>
       <p id="pricestate" class="progress-line">${feedStateHtml()}</p>
       <div class="bar"><span id="pricebar" style="width:100%"></span></div>
       <p class="note">買取相場は<b>買取価格</b>（お店がカードを買い取る価格）だけを使います。販売価格・出品価格・取引価格は使いません。価格のないカードは「相場未取得」と表示し、0円としては数えません。</p>
-      <p class="note">公開の相場データは、利用条件で自動取得が認められた取得元が見つかった場合に、アプリ本体とは別に配信します（現在は該当する取得元がないため、配信していません）。アプリを開いている間は1時間ごとに確認し、取得できなかったときは前回の価格をそのまま使います。</p>
+      <p class="note">「相場ファイルを取り込む」：PCで作った相場ファイル（ポケモンカード相場.json）を選ぶと、この端末に取り込みます。取り込んだ相場は自分で使うためだけのもので、ほかの人に渡したり公開したりしないでください。</p>
+      <p class="note">「最新相場を取得」は、このアプリのサイトで配信している相場データを確認します（現在、配信している相場データはありません）。取得や取り込みに失敗したときは、前回の価格をそのまま使います。</p>
       <p class="note">カードの拡大画面の「買取価格を記録する」で、お店で確認した買取価格をこの端末に記録できます（記録 <b data-test="own-prices">${Object.values(state.prices ?? {}).reduce((n, l) => n + l.length, 0)}</b> 件）。記録はバックアップに含まれます。</p>
     </section>
     <section class="panel">
@@ -1101,6 +1139,7 @@ function renderSettings() {
   $main.querySelector('#packfile')?.addEventListener('change', importPack);
   $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
   $main.querySelector('#pricefetch').addEventListener('click', () => refreshFeed(true));
+  $main.querySelector('#pricefile').addEventListener('change', importPriceFile);
   $main.querySelector('#update').addEventListener('click', doUpdate);
   refreshOfflineState();
 }
