@@ -5,9 +5,10 @@ import {
   priceInfo, priceHistory, valueStats, sortCards, parsePrice, addPrice, removePrice, parseFeed,
   decryptFeed, normalizePassphrase,
   withSession, sessionDelta, sessionStats, sessionItems, endSession, historySeries, statsOf,
+  collectionCatalog, canAddToCollection, addSeriesToCollection, compareSeriesCode, normalize,
 } from './core.js';
 
-export const APP_VERSION = '1.8.3';
+export const APP_VERSION = '1.9.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -20,6 +21,12 @@ const $toast = document.getElementById('toast');
 const store = new Store();
 let catalog = null;
 let state = emptyState();
+/** 図鑑（全シリーズ）。catalog はそのうちコレクションの対象シリーズだけ */
+let fullCatalog = null;
+/** コレクションの対象シリーズを、保存データ（図鑑から追加したシリーズ）に合わせて作り直す */
+function refreshCatalog() {
+  catalog = collectionCatalog(fullCatalog, state.collectionAdds ?? []);
+}
 let saveChain = Promise.resolve();
 /** 一覧画面の絞り込み条件（シリーズごとに保持） */
 const filters = {};
@@ -79,7 +86,7 @@ async function readPackInfo() {
 
 /** 画像パックがないとき：画像の場所を外して代替表示にする（存在しない画像を読みに行かない） */
 function stripImages() {
-  for (const s of catalog.series) {
+  for (const s of fullCatalog.series) {
     s.package = null;
     for (const c of s.cards) c.image = null;
   }
@@ -99,7 +106,7 @@ async function cachedImagePaths() {
 async function stripMissingImages() {
   const have = await cachedImagePaths();
   let missing = 0;
-  for (const s of catalog.series) {
+  for (const s of fullCatalog.series) {
     if (s.package && !have.has(s.package)) s.package = null;
     for (const c of s.cards) if (c.image && !have.has(c.image)) { c.image = null; missing++; }
   }
@@ -314,9 +321,11 @@ async function boot() {
   try {
     const res = await fetch('data/cards.json', { cache: 'no-cache' });
     if (!res.ok) throw new Error(`カードデータを読み込めませんでした（${res.status}）`);
-    catalog = prepareCatalog(await res.json());
-    imageMode = catalog.imageMode ?? 'local';
-    rawImagePaths = { series: catalog.series.map((s) => ({ package: s.package, cards: s.cards.map((c) => c.image).filter(Boolean) })) };
+    // 図鑑（全シリーズ）とコレクション（対象シリーズだけ）。カードの中身は同じもの（画像も共用）
+    fullCatalog = prepareCatalog(await res.json());
+    catalog = collectionCatalog(fullCatalog);
+    imageMode = fullCatalog.imageMode ?? 'local';
+    rawImagePaths = { series: fullCatalog.series.map((s) => ({ package: s.package, cards: s.cards.map((c) => c.image).filter(Boolean) })) };
     if (imageMode === 'import') {
       // 公開版：画像は配信しない。この端末に画像パックを取り込んだときだけ、端末内の画像を表示する
       packInfo = await readPackInfo();
@@ -329,6 +338,7 @@ async function boot() {
   }
   const loaded = await store.load();
   if (loaded) state = loaded.state;
+  refreshCatalog();
   $save.textContent = loaded ? '保存済み' : '';
   v1Saved = await store.v1Backup();
   // 旧形式（所持・未所持）から所持枚数の形式へ移行したとき（1回だけ）
@@ -551,11 +561,16 @@ function route() {
   $back.setAttribute('href', '#/');
   document.querySelectorAll('.tabbar a').forEach((a) => a.removeAttribute('aria-current'));
   const hm = h.match(/^\/history(?:\/([\w-]+))?$/);
+  const zm = h.match(/^\/zukan(?:\/([^/?]+))?$/);
   const code = m ? decodeURIComponent(m[1]) : null;
   if (m && (code === ALL || catalog.series.some((s) => s.code === code))) {
     if (m[2] !== undefined) filters[code] = { own: 'all', rarity: decodeURIComponent(m[2]), q: '', sort: filters[code]?.sort ?? 'number' };
     renderList(code);
     document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
+  } else if (zm) {
+    const zc = zm[1] ? decodeURIComponent(zm[1]) : null;
+    if (zc && fullCatalog.series.some((s) => s.code === zc)) renderZukanList(zc); else renderZukanHome();
+    document.querySelector('.tabbar a[data-tab="zukan"]').setAttribute('aria-current', 'page');
   } else if (h === '/session') {
     renderSessionPage();
     document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
@@ -713,7 +728,7 @@ function imgHtml(c, { lazy = true, full = false, alt = '' } = {}) {
 function rarityGroup(r) {
   if (['RR'].includes(r)) return 'rr';
   if (['AR', 'SR'].includes(r)) return 'ar';
-  if (['SAR', 'UR', 'MUR', 'FUR', 'RGB'].includes(r)) return 'sar';
+  if (['SAR', 'MA', 'UR', 'MUR', 'FUR', 'RGB'].includes(r)) return 'sar';
   return 'base';
 }
 
@@ -1096,7 +1111,10 @@ function countDialog(c) {
 
 // 閉じたあとは開く前の一覧のスクロール位置に戻す（iPhone でダイアログの開閉時に位置がずれることがあるため）
 let viewerScrollY = null;
-function openViewer(id) {
+/** 'collection'＝コレクション（枚数・相場あり）／'zukan'＝図鑑（鑑賞だけ） */
+let viewerMode = 'collection';
+function openViewer(id, mode = 'collection') {
+  viewerMode = mode;
   viewerIndex = viewerList.indexOf(id);
   drawViewer(id);
   if (!$viewer.open) {
@@ -1121,53 +1139,87 @@ function vsessionHtml(c) {
   return `<div class="vsession" data-test="vsession"><span>登録前 <b>${fmt(now - d)}</b>枚</span><span class="${d > 0 ? 'plus' : 'minus'}">今回 <b>${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}</b>枚</span><span>現在 <b>${fmt(now)}</b>枚</span></div>`;
 }
 
-// 下スワイプで拡大画面を閉じる（Ver.1.8.3）
-// - カード画像（またはその上の余白）から下へ引いたときだけ。画面がいちばん上までスクロールされているときに限る（途中なら通常のスクロール）
-// - ボタン・枚数・価格推移グラフなどから始めた操作、上・横方向の操作は対象外
-// - 一定の距離か速さを超えたら閉じ、短いときは元の位置に戻す
+// 拡大画面のスワイプ（Ver.1.8.3：下スワイプで閉じる／Ver.1.9.0：左右スワイプで前後のカード）
+// - カード画像（またはその上の余白）から始めた操作だけ。ボタン・枚数・価格推移グラフなどから始めた操作は対象外
+// - 最初に大きく動いた向きで決める（横＝前後のカード、下＝閉じる）。途中で向きは変えない＝左右と下が干渉しない
+// - 下スワイプは画面がいちばん上までスクロールされているときだけ（途中なら通常のスクロール）
+// - 一定の距離か速さを超えたら実行し、短いときは元の位置に戻す
 const swipe = { st: null };
 function vbodyEl() { return $viewer.querySelector('.vbody'); }
+/** 前後のカードへ（検索・絞り込みの表示対象の中で） */
+function viewerGo(step) {
+  const i = viewerIndex + step;
+  if (i < 0 || i >= viewerList.length) return false;
+  viewerIndex = i;
+  drawViewer(viewerList[i]);
+  $viewer.scrollTop = 0;
+  return true;
+}
 $viewer.addEventListener('touchstart', (e) => {
   swipe.st = null;
-  if (e.touches.length !== 1 || $viewer.scrollTop > 2) return;
+  if (e.touches.length !== 1) return;
   const t = e.touches[0];
   const wb = $viewer.querySelector('.vimgwrap')?.getBoundingClientRect().bottom ?? 0;
   if (t.clientY > wb || e.target.closest('button, a, input, select, .qty, .vprice, .chart')) return;
   const now = performance.now();
-  swipe.st = { x: t.clientX, y: t.clientY, dy: 0, active: false, lastY: t.clientY, lastT: now, v: 0 };
+  swipe.st = { x: t.clientX, y: t.clientY, dx: 0, dy: 0, mode: null, scrolled: $viewer.scrollTop > 2, lastX: t.clientX, lastY: t.clientY, lastT: now, v: 0 };
 }, { passive: true });
 $viewer.addEventListener('touchmove', (e) => {
   const sw = swipe.st;
   if (!sw) return;
   const t = e.touches[0];
   const dx = t.clientX - sw.x, dy = t.clientY - sw.y;
-  if (!sw.active) {
+  if (!sw.mode) {
     if (Math.abs(dy) < 8 && Math.abs(dx) < 8) return;
-    if (dy <= 0 || Math.abs(dx) > Math.abs(dy) || $viewer.scrollTop > 2) { swipe.st = null; return; }
-    sw.active = true;
+    if (Math.abs(dx) > Math.abs(dy)) sw.mode = viewerList.length > 1 ? 'h' : null;
+    else if (dy > 0 && !sw.scrolled && $viewer.scrollTop <= 2) sw.mode = 'v';
+    if (!sw.mode) { swipe.st = null; return; }
     $viewer.classList.add('dragging');
   }
-  e.preventDefault(); // 下へ引いている間は画面のスクロール（iPhone の引っぱり）をさせない
+  e.preventDefault(); // スワイプ中は画面のスクロール（iPhone の引っぱり）をさせない
   const now = performance.now();
-  sw.v = (t.clientY - sw.lastY) / Math.max(1, now - sw.lastT);
-  sw.lastY = t.clientY; sw.lastT = now; sw.dy = dy;
+  const dt = Math.max(1, now - sw.lastT);
+  sw.v = sw.mode === 'h' ? (t.clientX - sw.lastX) / dt : (t.clientY - sw.lastY) / dt;
+  sw.lastX = t.clientX; sw.lastY = t.clientY; sw.lastT = now; sw.dx = dx; sw.dy = dy;
   const b = vbodyEl();
-  if (b) { b.style.transition = 'none'; b.style.transform = `translateY(${dy}px)`; b.style.opacity = String(Math.max(0.35, 1 - dy / 900)); }
+  if (!b) return;
+  b.style.transition = 'none';
+  if (sw.mode === 'v') { b.style.transform = `translateY(${dy}px)`; b.style.opacity = String(Math.max(0.35, 1 - dy / 900)); return; }
+  // 端のカードでは、それ以上進めないことが分かるよう動きを小さくする
+  const edge = (dx > 0 && viewerIndex <= 0) || (dx < 0 && viewerIndex >= viewerList.length - 1);
+  b.style.transform = `translateX(${edge ? dx * 0.25 : dx}px)`;
 }, { passive: false });
 function swipeEnd() {
   const sw = swipe.st;
   swipe.st = null;
-  if (!sw?.active) return;
+  if (!sw?.mode) return;
   $viewer.classList.remove('dragging');
   const b = vbodyEl();
-  const limit = Math.min(140, $viewer.clientHeight * 0.18);
-  if (sw.dy > limit || (sw.v > 0.45 && sw.dy > 50)) {
-    if (b) { b.style.transition = 'transform .18s ease-in, opacity .18s'; b.style.transform = `translateY(${$viewer.clientHeight}px)`; b.style.opacity = '0'; }
-    $viewer.dataset.swiped = '1';
-    setTimeout(() => { if ($viewer.open) $viewer.close(); }, 180);
-  } else if (b) {
-    b.style.transition = 'transform .2s ease-out, opacity .2s'; b.style.transform = ''; b.style.opacity = '';
+  const back = () => { if (b) { b.style.transition = 'transform .2s ease-out, opacity .2s'; b.style.transform = ''; b.style.opacity = ''; } };
+  if (sw.mode === 'v') {
+    const limit = Math.min(140, $viewer.clientHeight * 0.18);
+    if (sw.dy > limit || (sw.v > 0.45 && sw.dy > 50)) {
+      if (b) { b.style.transition = 'transform .18s ease-in, opacity .18s'; b.style.transform = `translateY(${$viewer.clientHeight}px)`; b.style.opacity = '0'; }
+      $viewer.dataset.swiped = '1';
+      setTimeout(() => { if ($viewer.open) $viewer.close(); }, 180);
+    } else back();
+    return;
   }
+  const w = $viewer.clientWidth;
+  const limit = Math.min(90, w * 0.22);
+  const step = (sw.dx < -limit || (sw.v < -0.45 && sw.dx < -40)) ? 1 : (sw.dx > limit || (sw.v > 0.45 && sw.dx > 40)) ? -1 : 0;
+  const i = viewerIndex + step;
+  if (!step || i < 0 || i >= viewerList.length) { back(); return; }
+  if (b) { b.style.transition = 'transform .14s ease-in'; b.style.transform = `translateX(${step > 0 ? -w : w}px)`; }
+  setTimeout(() => {
+    viewerGo(step);
+    const nb = vbodyEl();
+    if (!nb) return;
+    nb.style.transition = 'none';
+    nb.style.transform = `translateX(${step > 0 ? w * 0.35 : -w * 0.35}px)`;
+    nb.style.opacity = '0.4';
+    requestAnimationFrame(() => requestAnimationFrame(() => { nb.style.transition = 'transform .18s ease-out, opacity .18s'; nb.style.transform = ''; nb.style.opacity = ''; }));
+  }, 140);
 }
 $viewer.addEventListener('touchend', swipeEnd);
 $viewer.addEventListener('touchcancel', swipeEnd);
@@ -1183,20 +1235,21 @@ function viewerAspect(c, full) {
 let viewerFull = false;
 function drawViewer(id, full = false) {
   viewerFull = full;
-  const c = catalog.byId.get(id);
-  const series = catalog.series.find((s) => s.code === c.series);
+  const c = fullCatalog.byId.get(id);
+  const series = fullCatalog.series.find((s) => s.code === c.series);
   const pair = !!(c.image && c.crop);
+  const zukan = viewerMode === 'zukan';
   // 画像は「使える画面の高さ（セーフエリアを除く）」と横幅の両方に収まる大きさにする（切り取らない）
   $viewer.innerHTML = `<div class="vbody">
-    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${140 + (c.variant ? 28 : 0) + (pair ? 50 : 0) + 46}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
+    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${(zukan ? 128 : 140) + (c.variant ? 28 : 0) + (pair ? 50 : 0) + (zukan ? 0 : 46)}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
     ${c.image && c.crop ? `<button type="button" class="btn vpair" data-v="${full ? 'half' : 'full'}">${full ? `このカード（${esc(numLabel(c))}）だけを表示` : '2枚1組の全体を表示'}</button>` : ''}
     <div class="vinfo">
       <div class="t"><b>${esc(c.name)}</b><span>${esc(series.code)} ${esc(numLabel(c))}・${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}</span></div>
-      ${qtyHtml(c, 'qty vqty')}
+      ${zukan ? '' : qtyHtml(c, 'qty vqty')}
     </div>
-    ${vsessionHtml(c)}
+    ${zukan ? '' : vsessionHtml(c)}
     <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
-    ${vpriceHtml(c)}
+    ${zukan ? '' : vpriceHtml(c)}
     ${c.official === false
       ? `<p class="vnote"><b>公式未掲載のカード</b>：${esc(c.note ?? '')}<br>${(c.sources ?? []).map((u) => /^https:\/\//.test(u) ? `<a href="${esc(u.split(' ')[0])}" target="_blank" rel="noopener noreferrer">${esc(new URL(u.split(' ')[0]).hostname)}</a>` : '').join('・')}${c.image && c.imageSource ? `<br>画像の出典：${esc(c.imageSource)}` : ''}</p>`
       : (/^https:\/\/www\.pokemon-card\.com\/card-search\//.test(c.officialUrl ?? '') ? `<p class="vnote"><a href="${esc(c.officialUrl)}" target="_blank" rel="noopener noreferrer">公式サイトのカード詳細を見る</a></p>` : '')}
@@ -1221,8 +1274,8 @@ $viewer.addEventListener('click', (e) => {
   else if (b.dataset.v === 'delprice') deletePrice(id, b.dataset.at, b.dataset.src);
   else if (b.dataset.v === 'full') drawViewer(id, true);
   else if (b.dataset.v === 'half') drawViewer(id, false);
-  else if (b.dataset.v === 'prev' && viewerIndex > 0) { viewerIndex--; drawViewer(viewerList[viewerIndex]); $viewer.scrollTop = 0; }
-  else if (b.dataset.v === 'next' && viewerIndex < viewerList.length - 1) { viewerIndex++; drawViewer(viewerList[viewerIndex]); $viewer.scrollTop = 0; }
+  else if (b.dataset.v === 'prev') viewerGo(-1);
+  else if (b.dataset.v === 'next') viewerGo(1);
 });
 
 // ---------- 拡大画面：買取相場・推移グラフ・価格の記録 ----------
@@ -1373,7 +1426,8 @@ function renderSettings() {
   // 画像の取り込み：カード画像・パック写真・ホーム画面のアイコンは同じ画像パックに入っているので、取り込み場所は1か所だけ
   const cardTypes = catalog.series.reduce((n, s) => n + s.cards.length, 0);
   const cardsShown = packInfo ? imgCount : 0;
-  const pkgTotal = rawImagePaths.series.filter((s) => s.package).length;
+  // コレクションのシリーズのパック写真だけを数える（図鑑だけのシリーズは「図鑑の画像」の表で確認）
+  const pkgTotal = catalog.series.filter((s) => rawImagePaths.series[fullCatalog.series.findIndex((x) => x.code === s.code)]?.package).length;
   const pkgShown = packInfo ? catalog.series.filter((s) => s.package).length : 0;
   const iosSafari = isIOS() && !isStandalone();
   const mark = (ok) => (ok ? '<span class="ok">✓</span>' : '<span class="pend">－</span>');
@@ -1424,6 +1478,11 @@ function renderSettings() {
           ${hasPriceKey ? '<button class="btn danger" id="pricekeyclear">この端末の合言葉を削除</button>' : ''}</div>
         <p class="note">ふだんは操作不要です（アプリを開いたとき・開いている間は1時間ごとに自動で確認します）。「相場ファイルを取り込む」はPCで作った相場ファイル（ポケモンカード相場.json）を使う場合だけ。</p>
       </details>
+    </section>
+    <section class="panel" data-test="zimages">
+      <h2>図鑑の画像（シリーズ別）</h2>
+      <p class="note">図鑑の画像パック（例：ポケモンカード図鑑_M1L_メガブレイブ.pccpack）も、上の「画像をまとめて取り込む」から取り込めます。必要なシリーズだけ取り込めます。</p>
+      ${zukanImageTableHtml()}
     </section>
     <section class="panel">
       <h2>カード登録履歴</h2>
@@ -1486,6 +1545,8 @@ function renderSettings() {
   $main.querySelector('#clear').addEventListener('click', doClear);
   $main.querySelector('#cacheimgs')?.addEventListener('click', cacheAllImages);
   $main.querySelector('#packfile')?.addEventListener('change', importPack);
+  $main.querySelectorAll('[data-zdel]').forEach((b) => b.addEventListener('click', () => deleteZukanImages(b.dataset.zdel)));
+  fillZukanSizes();
   $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
   $main.querySelector('#pricefetch').addEventListener('click', () => refreshFeed(true));
   $main.querySelector('#pricefile').addEventListener('change', importPriceFile);
@@ -1610,7 +1671,7 @@ async function doImport(e) {
   if (!file) return;
   let parsed;
   try {
-    parsed = parseBackup(await file.text(), catalog);
+    parsed = parseBackup(await file.text(), fullCatalog);
   } catch (err) {
     await confirmDialog({ title: '復元できません', body: `<p class="warn">${esc(err.message)}</p><p class="note">現在の所持データは変更していません。</p>`, ok: '閉じる', cancel: false });
     return;
@@ -1630,7 +1691,8 @@ async function doImport(e) {
   if (!ok) return;
   await store.keepHistory(state, 'restore');
   // 登録履歴は、バックアップにあれば置き換え、なければこの端末の履歴を残す。登録途中の状態はバックアップのもの（なければ新しく始める）
-  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, updatedAt: state.updatedAt };
+  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, collectionAdds: parsed.collectionAdds ?? state.collectionAdds ?? [], updatedAt: state.updatedAt };
+  refreshCatalog();
   await persist();
   toast('バックアップから復元しました');
   renderSettings();
@@ -1650,6 +1712,195 @@ async function doClear() {
   await persist();
   toast('所持データをすべて解除しました');
   renderSettings();
+}
+
+// ---------- 図鑑（Ver.1.9.0）：シリーズ別にカードを鑑賞する（所持枚数・相場・登録は表示しない） ----------
+
+let zukanQuery = '';
+const zfilters = {};
+const dateJa = (d) => (d ? `${Number(d.slice(0, 4))}年${Number(d.slice(5, 7))}月${Number(d.slice(8, 10))}日` : '発売日未確認');
+const zukanSorted = () => [...fullCatalog.series].sort((a, b) => compareSeriesCode(a.code, b.code));
+const inCollection = (code) => catalog.series.some((s) => s.code === code);
+/** シリーズの画像の状況（この端末で表示できるカード画像の数） */
+const zukanImages = (s) => s.cards.filter((c) => c.image).length;
+
+function renderZukanHome() {
+  $title.textContent = '図鑑';
+  $back.classList.add('hidden');
+  const eras = fullCatalog.eras?.length ? fullCatalog.eras : [{ id: 'MEGA', name: 'MEGA' }];
+  const q = normalize(zukanQuery);
+  const hit = (s) => !q || normalize(`${s.code} ${s.name}`).includes(q);
+  const total = fullCatalog.series.reduce((n, s) => n + s.cards.length, 0);
+  const groups = eras.map((e) => [e, zukanSorted().filter((s) => (s.era ?? 'MEGA') === e.id && hit(s))]);
+  const other = zukanSorted().filter((s) => !eras.some((e) => e.id === (s.era ?? 'MEGA')) && hit(s));
+  if (other.length) groups.push([{ id: 'other', name: 'そのほか' }, other]);
+  $main.innerHTML = `
+    <section class="panel zhead">
+      <p class="note">収録 <b data-test="zseries">${fullCatalog.series.length}</b> シリーズ・<b data-test="zcards">${fmt(total)}</b> 種類。シリーズを選ぶと、カードを番号順に見られます（所持枚数・相場は表示しません）。</p>
+      <input id="zq" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="シリーズ名・コードで検索" aria-label="シリーズ名・コードで検索" value="${esc(zukanQuery)}">
+    </section>
+    <div id="zgroups">${zukanGroupsHtml(groups)}</div>`;
+  $main.querySelector('#zq').addEventListener('input', (e) => {
+    zukanQuery = e.target.value;
+    const qq = normalize(zukanQuery);
+    const h2 = (s) => !qq || normalize(`${s.code} ${s.name}`).includes(qq);
+    const g2 = eras.map((er) => [er, zukanSorted().filter((s) => (s.era ?? 'MEGA') === er.id && h2(s))]);
+    $main.querySelector('#zgroups').innerHTML = zukanGroupsHtml(g2);
+  });
+}
+
+function zukanGroupsHtml(groups) {
+  const shown = groups.filter(([, list]) => list.length);
+  if (!shown.length) return '<p class="empty" data-test="zempty">該当するシリーズはありません</p>';
+  return shown.map(([e, list]) => `<section class="zera" data-era="${esc(e.id)}">
+      <h2 class="zera-h">${esc(e.name)}${e.note ? `<small>${esc(e.note)}</small>` : ''}<small>${list.length} シリーズ</small></h2>
+      <div class="series-list zlist">${list.map((s) => {
+        const n = zukanImages(s);
+        return `<a class="series zseries" href="#/zukan/${encodeURIComponent(s.code)}" data-zseries="${esc(s.code)}">
+          <div class="pkg">${s.package ? `<img src="${esc(s.package)}" alt="${esc(s.name)} パッケージ" loading="lazy">` : pkgFaceHtml(s)}</div>
+          <div class="info">
+            <span class="code">${esc(s.code)}</span>${inCollection(s.code) ? '<span class="zin">コレクション管理中</span>' : ''}
+            <div class="name">${esc(s.name)}</div>
+            <div class="note sub">${esc(dateJa(s.releaseDate))}発売・<b data-test="zcount">${s.cards.length}</b> 種類</div>
+            <div class="note sub" data-test="zimg">画像 ${n === s.cards.length ? `<span class="ok">✓ ${n} / ${s.cards.length}</span>` : `${n} / ${s.cards.length}`}</div>
+          </div>
+          <span class="chev" aria-hidden="true">›</span>
+        </a>`;
+      }).join('')}</div>
+    </section>`).join('');
+}
+
+function renderZukanList(code) {
+  const s = fullCatalog.series.find((x) => x.code === code);
+  const f = (zfilters[code] ??= { rarity: '', q: '' });
+  $title.textContent = `図鑑：${s.name}`;
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', '#/zukan');
+  const rarities = raritiesOf(s.cards, fullCatalog.rarityOrder ?? []);
+  if (f.rarity && !rarities.includes(f.rarity)) f.rarity = '';
+  const n = zukanImages(s);
+  const inCol = inCollection(code);
+  $main.innerHTML = `
+    <section class="panel zinfo">
+      <div class="zinfo-row"><span class="code">${esc(s.code)}</span><b>${esc(s.name)}</b></div>
+      <p class="note">${esc(dateJa(s.releaseDate))}発売${s.releaseNote ? `（${esc(s.releaseNote)}）` : ''}・<b data-test="zcount">${s.cards.length}</b> 種類・画像 <span data-test="zimg">${n} / ${s.cards.length}</span></p>
+      ${inCol
+        ? `<p class="note zinnote" data-test="zincol">このシリーズはコレクションで管理しています。<a href="#/s/${encodeURIComponent(code)}">コレクションで開く ›</a></p>`
+        : `<button type="button" class="btn primary wide" id="zadd" data-test="zadd">コレクションに追加する</button>`}
+    </section>
+    <div class="controls zcontrols">
+      <div class="row2">
+        <select id="zrarity" aria-label="レアリティで絞り込み">
+          <option value="">全レアリティ</option>
+          ${rarities.map((r) => `<option value="${esc(r)}"${f.rarity === r ? ' selected' : ''}>${esc(rarityLabel(r))}（${s.cards.filter((c) => c.rarity === r).length}）</option>`).join('')}
+        </select>
+        <input id="zq2" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="カード名・番号で検索" aria-label="カード名・番号で検索" value="${esc(f.q)}">
+      </div>
+    </div>
+    <p class="resultinfo" id="zinfo"></p>
+    <div class="zgrid" id="zgrid"></div>`;
+  const $grid = $main.querySelector('#zgrid');
+  const draw = () => {
+    const list = filterCards(s.cards, emptyState(), { rarity: f.rarity, q: f.q });
+    viewerList = list.map((c) => c.id);
+    $main.querySelector('#zinfo').textContent = `${list.length} 種類を表示中（全 ${s.cards.length} 種類）`;
+    $grid.innerHTML = list.length ? list.map(zcellHtml).join('') : '<p class="empty">該当するカードはありません</p>';
+  };
+  draw();
+  $main.querySelector('#zrarity').addEventListener('change', (e) => { f.rarity = e.target.value; draw(); });
+  $main.querySelector('#zq2').addEventListener('input', (e) => { f.q = e.target.value; draw(); });
+  $grid.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-zid]');
+    if (b) openViewer(b.dataset.zid, 'zukan');
+  });
+  $main.querySelector('#zadd')?.addEventListener('click', () => addToCollectionFlow(code));
+}
+
+function zcellHtml(c) {
+  const label = `${numLabel(c)} ${c.name}（${c.rarity}）`;
+  return `<button type="button" class="zcell" data-zid="${esc(c.id)}" aria-label="${esc(label)} を拡大表示">
+    <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}</div>
+    <div class="zmeta"><span>${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
+    <div class="zname">${esc(c.name)}</div>
+  </button>`;
+}
+
+/** 図鑑のシリーズをコレクションに追加する（確認してから。新しいカードは0枚） */
+async function addToCollectionFlow(code) {
+  const s = fullCatalog.series.find((x) => x.code === code);
+  if (!canAddToCollection(fullCatalog, state, code)) { toast('このシリーズはすでにコレクションで管理しています'); return; }
+  const ok = await confirmDialog({
+    title: `「${s.name}」をコレクションに追加しますか？`,
+    body: `<p>${esc(s.code)} ${esc(s.name)}の <b>${s.cards.length}</b> 種類を、コレクション（所持枚数の管理）の対象にします。</p>
+      <ul class="endlist"><li>新しいカードの所持枚数は 0枚から始まります（ほかのシリーズの所持枚数は変わりません）。</li>
+      <li>図鑑の画像をそのまま使います（取り込み直しは不要です）。</li>
+      <li>コレクションの全種類数・コンプリート率などの集計に、このシリーズが加わります。</li>
+      <li>買取相場の自動取得の対象には、まだ入っていません（取得できる場合だけ表示します）。</li></ul>`,
+    ok: 'コレクションに追加する',
+  });
+  if (!ok) return;
+  state = addSeriesToCollection(state, fullCatalog, code);
+  refreshCatalog();
+  await persist();
+  toast(`「${s.name}」をコレクションに追加しました`);
+  renderZukanList(code);
+}
+
+/** 保存・設定：シリーズ別の画像の状況（取り込み済みの数・この端末の保存容量）。図鑑だけのシリーズは画像を削除できる */
+function zukanImageTableHtml() {
+  return `<table class="htable ztable" data-test="ztable"><thead><tr><th>シリーズ</th><th>画像</th><th>容量</th><th></th></tr></thead><tbody>
+    ${zukanSorted().map((s) => {
+      const n = zukanImages(s);
+      const del = imageMode === 'import' && !inCollection(s.code) && (n > 0 || s.package);
+      return `<tr data-zrow="${esc(s.code)}"><td>${esc(s.code)} ${esc(s.name)}${inCollection(s.code) ? '<br><small>コレクション</small>' : '<br><small>図鑑のみ</small>'}</td>
+        <td>${n} / ${s.cards.length}${s.package ? '<br><small>写真 ✓</small>' : '<br><small>写真 －</small>'}</td>
+        <td data-zsize="${esc(s.code)}">${imageMode === 'import' ? '…' : '－'}</td>
+        <td>${del ? `<button type="button" class="btn small danger" data-zdel="${esc(s.code)}">削除</button>` : ''}</td></tr>`;
+    }).join('')}
+  </tbody></table>`;
+}
+
+/** シリーズの画像の場所（カード画像・パック写真）。2枚1組で同じ画像を使うカードは1回だけ数える */
+function seriesImagePaths(code) {
+  const raw = rawImagePaths.series[fullCatalog.series.findIndex((s) => s.code === code)];
+  return raw ? [...new Set([raw.package, ...raw.cards].filter(Boolean))] : [];
+}
+
+/** この端末に保存した画像の容量（シリーズ別）。取り込むときに付けた大きさの記録から数える */
+async function fillZukanSizes() {
+  if (imageMode !== 'import' || !('caches' in window)) return;
+  try {
+    const cache = await caches.open(IMAGE_CACHE);
+    for (const s of zukanSorted()) {
+      const cell = $main.querySelector(`[data-zsize="${CSS.escape(s.code)}"]`);
+      if (!cell) return;
+      let bytes = 0;
+      for (const p of seriesImagePaths(s.code)) {
+        const r = await cache.match(new URL(p, location.href).href);
+        if (r) bytes += Number(r.headers.get('Content-Length')) || 0;
+      }
+      cell.textContent = bytes ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : '0MB';
+    }
+  } catch {}
+}
+
+/** 図鑑だけのシリーズの画像を、この端末から削除する（コレクションで使っている画像は消さない） */
+async function deleteZukanImages(code) {
+  const s = fullCatalog.series.find((x) => x.code === code);
+  if (!s || inCollection(code)) return;
+  const used = new Set(catalog.series.flatMap((x) => seriesImagePaths(x.code)));
+  const paths = seriesImagePaths(code).filter((p) => !used.has(p));
+  const ok = await confirmDialog({
+    title: `「${s.name}」の画像を削除しますか？`,
+    body: `<p>この端末に保存した ${esc(s.code)} ${esc(s.name)} の画像（最大 ${paths.length} ファイル）を削除します。カード情報・所持枚数・ほかのシリーズの画像は消えません。</p><p class="note">あとで図鑑の画像パックを取り込めば、また表示できます。</p>`,
+    ok: '削除する',
+    danger: true,
+  });
+  if (!ok) return;
+  const cache = await caches.open(IMAGE_CACHE);
+  for (const p of paths) await cache.delete(new URL(p, location.href).href);
+  toast(`「${s.name}」の画像を削除しました`);
+  setTimeout(() => location.reload(), 500);
 }
 
 // ---------- Service Worker ----------

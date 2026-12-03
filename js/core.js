@@ -22,7 +22,7 @@ export const MAX_COUNT = 9999;
  * カード一覧にないIDの所持情報も消さずに残す（集計対象外）。シリーズの入れ替えや更新で一時的に一覧から外れても失わない。
  */
 export function emptyState() {
-  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [] };
+  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [], collectionAdds: [] };
 }
 
 // ---------- カード一覧 ----------
@@ -57,6 +57,41 @@ export function prepareCatalog(raw) {
   const byId = new Map();
   for (const s of series) for (const c of s.cards) byId.set(c.id, c);
   return { ...raw, series, byId };
+}
+
+// ---------- 図鑑とコレクション（Ver.1.9.0） ----------
+//
+// cards.json には図鑑の全シリーズが入る。collection: false のシリーズは図鑑だけ（初期状態ではコレクションの対象外）。
+// 利用者が図鑑から「コレクションに追加する」と、state.collectionAdds にシリーズコードが入り、コレクションの対象になる。
+// コレクションの集計・所持・相場などは、すべてコレクションの対象シリーズだけで計算する（図鑑の追加で数が変わらない）
+
+const SERIES_CODE_RE = /^[A-Za-z0-9]{1,12}$/;
+
+/** シリーズコードの並び（M1L・M1S・M2・M2a・M3 … M6a・M7） */
+export const compareSeriesCode = (a, b) => String(a).localeCompare(String(b), 'en', { numeric: true, sensitivity: 'base' }) || String(a).localeCompare(String(b));
+
+/** 図鑑のうち、コレクションの対象のシリーズだけの一覧（カードは図鑑と同じもの＝画像も共用） */
+export function collectionCatalog(full, adds = []) {
+  const set = new Set(adds ?? []);
+  const series = full.series.filter((s) => s.collection !== false || set.has(s.code));
+  const byId = new Map();
+  for (const se of series) for (const c of se.cards) byId.set(c.id, c);
+  return { ...full, series, byId, full };
+}
+
+/** コレクションに追加できるシリーズか（図鑑だけのシリーズで、まだ追加していない） */
+export const canAddToCollection = (full, state, code) => !!full.series.find((s) => s.code === code && s.collection === false) && !(state.collectionAdds ?? []).includes(code);
+
+/** 図鑑のシリーズをコレクションに追加する（二重に追加しない。所持枚数は変えない＝新しいカードは0枚） */
+export function addSeriesToCollection(state, full, code) {
+  if (!SERIES_CODE_RE.test(code ?? '') || !full.series.some((s) => s.code === code)) throw new Error('シリーズが見つかりません。');
+  if (!canAddToCollection(full, state, code)) return state;
+  return { ...state, collectionAdds: [...(state.collectionAdds ?? []), code].sort(compareSeriesCode) };
+}
+
+export function cleanCollectionAdds(raw) {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((c) => typeof c === 'string' && SERIES_CODE_RE.test(c)))].sort(compareSeriesCode);
 }
 
 // ---------- 集計 ----------
@@ -549,6 +584,8 @@ export function exportBackup(state, catalog) {
       // 今回の登録（途中の状態）とカード登録履歴（Ver.1.8.3）
       ...(state.session ? { session: state.session } : {}),
       ...((state.history ?? []).length ? { history: state.history } : {}),
+      // 図鑑からコレクションに追加したシリーズ（Ver.1.9.0）
+      ...((state.collectionAdds ?? []).length ? { collectionAdds: state.collectionAdds } : {}),
     },
     null,
     1,
@@ -626,7 +663,13 @@ export function parseBackup(text, catalog) {
     history = cleanHistory(raw.history);
   }
   if (raw.session !== undefined && raw.session !== null) session = cleanSession(raw.session);
-  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [] };
+  // コレクションに追加したシリーズ（Ver.1.9.0 から。なければ null＝この端末の設定を残す）
+  let collectionAdds = null;
+  if (raw.collectionAdds !== undefined) {
+    if (!Array.isArray(raw.collectionAdds)) throw new Error('バックアップの中身が壊れています（コレクションに追加したシリーズ）。');
+    collectionAdds = cleanCollectionAdds(raw.collectionAdds);
+  }
+  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [], collectionAdds: collectionAdds ?? [] };
   const ids = Object.keys(counts);
   const known = ids.filter((id) => catalog.byId.has(id));
   return {
@@ -642,6 +685,7 @@ export function parseBackup(text, catalog) {
     priceCount: prices ? Object.values(prices).reduce((a, l) => a + l.length, 0) : 0,
     history,
     session,
+    collectionAdds,
   };
 }
 
@@ -655,7 +699,7 @@ export function upgradeState(raw) {
     if (!raw.counts || typeof raw.counts !== 'object' || Array.isArray(raw.counts)) return null;
     const counts = {};
     for (const [k, v] of Object.entries(raw.counts)) if (CARD_ID_RE.test(k) && Number.isInteger(v) && v > 0 && v <= MAX_COUNT) counts[k] = v;
-    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history) };
+    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history), collectionAdds: cleanCollectionAdds(raw.collectionAdds) };
   }
   if (raw.version > FORMAT_VERSION) return null; // 新しい版のデータは読まない（壊さない）
   if (!raw.owned || typeof raw.owned !== 'object' || Array.isArray(raw.owned)) return null;
@@ -679,7 +723,7 @@ export function pickState(cands) {
   if (!v2) return top;
   const counts = {};
   for (const id of Object.keys(top.counts)) counts[id] = Math.max(1, countOf(v2, id));
-  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [] };
+  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [], collectionAdds: v2.collectionAdds ?? [] };
 }
 
 /** 端末に保存する形。古い版（Ver.1.5.1まで）の画面でも所持・未所持が読めるよう owned も書く */
