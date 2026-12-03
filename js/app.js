@@ -6,7 +6,7 @@ import {
   decryptFeed, normalizePassphrase,
 } from './core.js';
 
-export const APP_VERSION = '1.7.2';
+export const APP_VERSION = '1.7.3';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
