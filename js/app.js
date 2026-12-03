@@ -6,7 +6,7 @@ import {
   decryptFeed, normalizePassphrase,
 } from './core.js';
 
-export const APP_VERSION = '1.7.3';
+export const APP_VERSION = '1.8.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -82,6 +82,27 @@ function stripImages() {
     s.package = null;
     for (const c of s.cards) c.image = null;
   }
+}
+
+/** この端末に取り込み済みの画像の場所（画像パックを取り込んだ画像キャッシュの中身） */
+async function cachedImagePaths() {
+  const set = new Set();
+  try {
+    const base = new URL('./', location.href).href;
+    for (const req of await (await caches.open(IMAGE_CACHE)).keys()) if (req.url.startsWith(base)) set.add(req.url.slice(base.length));
+  } catch {}
+  return set;
+}
+
+/** 取り込み済みの画像だけを表示する（新しいシリーズを追加したときなど、未取り込みの画像は代替表示にする） */
+async function stripMissingImages() {
+  const have = await cachedImagePaths();
+  let missing = 0;
+  for (const s of catalog.series) {
+    if (s.package && !have.has(s.package)) s.package = null;
+    for (const c of s.cards) if (c.image && !have.has(c.image)) { c.image = null; missing++; }
+  }
+  return missing;
 }
 
 /** カードデータに載っている画像の場所（取り込んでよいファイルの一覧） */
@@ -200,7 +221,7 @@ async function importPack(e) {
   const ok = await confirmDialog({
     title: '画像パックを取り込みますか？',
     body: `<p class="note">ファイル：<span data-test="packname">${esc(file.name)}</span></p>
-      <p>画像 <b>${h.images.length}</b> 枚（約${mb}MB）をこの端末に保存します。</p>
+      <p>画像 <b>${h.images.length}</b> 枚（約${mb}MB）をこの端末に保存します。${h.partial ? '<span data-test="packpartial">（追加分の画像パック：取り込み済みの画像はそのまま残します）</span>' : ''}</p>
       ${h.icons.length ? '<p data-test="packicons">ホーム画面のアイコン（5サイズ）も入っています。取り込むと、この端末のアイコンとして自動で設定します。</p>' : ''}
       <p class="note">作成日：${esc(h.createdAt?.slice(0, 10) ?? '?')}／カードデータ：${esc(h.dataVersion ?? '?')}</p>
       <p class="note">画像は公式サイトのものです。この端末で個人的に楽しむためだけに使い、画像パックをほかの人に渡したり、公開したりしないでください。</p>`,
@@ -225,7 +246,12 @@ async function importPack(e) {
     }
     // ホーム画面アイコン：「ホーム画面のアイコン（この端末だけ）」と同じ保存場所に入れる（取り込んだ画像の削除では消えない）
     if (h.icons.length) await saveIconsFromPack(file, h);
-    const info = { createdAt: h.createdAt, dataVersion: h.dataVersion, count: h.images.length, icons: h.icons.length > 0, bytes: file.size, importedAt: new Date().toISOString() };
+    // 追加分の画像パック（partial）は、取り込み済みの画像に足す。数は端末に実際にある画像で数える
+    const known = knownImagePaths();
+    const have = await cachedImagePaths();
+    const count = [...have].filter((p) => known.has(p)).length;
+    const add = h.partial && packInfo;
+    const info = { createdAt: h.createdAt, dataVersion: h.dataVersion, count, icons: h.icons.length > 0 || !!(add && packInfo.icons), bytes: (add ? packInfo.bytes ?? 0 : 0) + file.size, importedAt: new Date().toISOString() };
     await cache.put(packInfoUrl(), new Response(JSON.stringify(info), { headers: { 'Content-Type': 'application/json' } }));
   } catch (err) {
     const quota = err?.name === 'QuotaExceededError';
@@ -294,6 +320,7 @@ async function boot() {
       // 公開版：画像は配信しない。この端末に画像パックを取り込んだときだけ、端末内の画像を表示する
       packInfo = await readPackInfo();
       if (!packInfo) stripImages();
+      else await stripMissingImages();
     }
   } catch (e) {
     $main.innerHTML = `<div class="panel"><h2>読み込みエラー</h2><p class="warn">${esc(e.message)}</p><p class="note">所持データは変更していません。</p></div>`;
@@ -1106,6 +1133,7 @@ function renderSettings() {
         ? `<span class="ok">✓ 取り込み済み：${fmt(packInfo.count)} ファイル（約${(packInfo.bytes / 1024 / 1024).toFixed(0)}MB）</span>`
         : '画像はまだ取り込まれていません（カードは番号・名前で表示中）'}</p>
       <div class="bar"><span id="packbar" style="width:${packInfo ? 100 : 0}%"></span></div>
+      ${packInfo && (cardsShown < cardTypes || pkgShown < pkgTotal) ? `<p class="warn" data-test="packmissing">新しく追加されたカードの画像が、まだ取り込まれていません（${fmt(cardTypes - cardsShown)} 種類）。上のボタンで「<b>ポケモンカード画像集_追加分.pccpack</b>」（追加分だけ・軽い）か「ポケモンカード画像集.pccpack」（全部）を選んでください。取り込み済みの画像・所持枚数・価格はそのままです。</p>` : ''}
       <ul class="pkstat" data-test="pkstat">
         <li data-k="cards">${mark(cardsShown === cardTypes)}カード画像<b>${fmt(cardsShown)} / ${fmt(cardTypes)} 種類</b></li>
         <li data-k="pkg">${mark(pkgShown === pkgTotal && pkgTotal > 0)}パック写真<b>${pkgShown} / ${pkgTotal} 枚</b></li>

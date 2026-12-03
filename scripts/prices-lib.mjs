@@ -11,6 +11,7 @@ export const SOURCE = 'pokemoncard151.com（買取平均）';
 export const SITE = 'https://www.pokemoncard151.com';
 export const UA = 'PokemonCardCollection-personal/1.7 (personal, non-commercial; 4 pages, up to twice a day)';
 export const PAGES = {
+  M4: '/chronicle.php?p=m4-price-history',
   M5: '/chronicle.php?p=m5-price-history',
   M6: '/chronicle.php?p=storm-emeralda-price-history',
   M6a: '/chronicle.php?p=30th-celebration-price-history',
@@ -74,7 +75,7 @@ export function matchRows(catalog, code, rows) {
  * getHtml(code) がページの HTML を返す。読めなかったシリーズは前回までの価格をそのまま残す。
  * 戻り値：{ cards, latest（最終記録日）, report, added（追加した記録の数） }
  */
-export async function collect(catalog, prevCards, getHtml, { wait = 1500, log = console.log, supplement = false, maxCards = 30 } = {}) {
+export async function collect(catalog, prevCards, getHtml, { wait = 1500, log = console.log, supplement = false, maxCards = 40 } = {}) {
   const cards = structuredClone(prevCards ?? {});
   const report = { at: new Date().toISOString(), source: SOURCE, series: {}, missing: {} };
   let latest = null, added = 0;
