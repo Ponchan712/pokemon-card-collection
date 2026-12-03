@@ -8,7 +8,7 @@ import {
   collectionCatalog, canAddToCollection, addSeriesToCollection, compareSeriesCode, normalize,
 } from './core.js';
 
-export const APP_VERSION = '1.9.0';
+export const APP_VERSION = '1.9.1';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -1144,7 +1144,7 @@ function vsessionHtml(c) {
 // - 最初に大きく動いた向きで決める（横＝前後のカード、下＝閉じる）。途中で向きは変えない＝左右と下が干渉しない
 // - 下スワイプは画面がいちばん上までスクロールされているときだけ（途中なら通常のスクロール）
 // - 一定の距離か速さを超えたら実行し、短いときは元の位置に戻す
-const swipe = { st: null };
+const swipe = { st: null, busy: false }; // busy：カードを切り替えるアニメーションの途中（次のスワイプは受け付けない）
 function vbodyEl() { return $viewer.querySelector('.vbody'); }
 /** 前後のカードへ（検索・絞り込みの表示対象の中で） */
 function viewerGo(step) {
@@ -1157,7 +1157,7 @@ function viewerGo(step) {
 }
 $viewer.addEventListener('touchstart', (e) => {
   swipe.st = null;
-  if (e.touches.length !== 1) return;
+  if (e.touches.length !== 1 || swipe.busy) return;
   const t = e.touches[0];
   const wb = $viewer.querySelector('.vimgwrap')?.getBoundingClientRect().bottom ?? 0;
   if (t.clientY > wb || e.target.closest('button, a, input, select, .qty, .vprice, .chart')) return;
@@ -1211,6 +1211,8 @@ function swipeEnd() {
   const i = viewerIndex + step;
   if (!step || i < 0 || i >= viewerList.length) { back(); return; }
   if (b) { b.style.transition = 'transform .14s ease-in'; b.style.transform = `translateX(${step > 0 ? -w : w}px)`; }
+  swipe.busy = true;
+  setTimeout(() => { swipe.busy = false; }, 360);
   setTimeout(() => {
     viewerGo(step);
     const nb = vbodyEl();
