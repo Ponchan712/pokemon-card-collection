@@ -6,7 +6,7 @@ import {
   decryptFeed, normalizePassphrase,
 } from './core.js';
 
-export const APP_VERSION = '1.8.0';
+export const APP_VERSION = '1.8.1';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -922,10 +922,31 @@ function countDialog(c) {
 
 // ---------- 拡大表示 ----------
 
+// 閉じたあとは開く前の一覧のスクロール位置に戻す（iPhone でダイアログの開閉時に位置がずれることがあるため）
+let viewerScrollY = null;
 function openViewer(id) {
   viewerIndex = viewerList.indexOf(id);
   drawViewer(id);
-  if (!$viewer.open) $viewer.showModal();
+  if (!$viewer.open) {
+    viewerScrollY = window.scrollY;
+    $viewer.showModal();
+    $viewer.scrollTop = 0;
+  }
+}
+$viewer.addEventListener('close', () => {
+  if (viewerScrollY === null) return;
+  const y = viewerScrollY;
+  viewerScrollY = null;
+  if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y);
+  requestAnimationFrame(() => { if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y); });
+});
+
+/** 拡大画面で見せる範囲の縦横比（幅÷高さ）。2枚1組の片側は半分。画像の大きさが分からないときはカードの標準比 63:88 */
+function viewerAspect(c, full) {
+  const sz = c.image && c.imageSize;
+  if (!sz?.w || !sz?.h) return 63 / 88;
+  if (c.crop && !full) return c.crop === 'left' || c.crop === 'right' ? (sz.w / 2) / sz.h : sz.w / (sz.h / 2);
+  return sz.w / sz.h;
 }
 
 let viewerFull = false;
@@ -933,14 +954,16 @@ function drawViewer(id, full = false) {
   viewerFull = full;
   const c = catalog.byId.get(id);
   const series = catalog.series.find((s) => s.code === c.series);
+  const pair = !!(c.image && c.crop);
+  // 画像は「使える画面の高さ（セーフエリアを除く）」と横幅の両方に収まる大きさにする（切り取らない）
   $viewer.innerHTML = `<div class="vbody">
-    <button type="button" class="vclose" data-v="close" aria-label="閉じる">×</button>
-    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
+    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${pair ? 216 : 140}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
     ${c.image && c.crop ? `<button type="button" class="btn vpair" data-v="${full ? 'half' : 'full'}">${full ? `このカード（${esc(numLabel(c))}）だけを表示` : '2枚1組の全体を表示'}</button>` : ''}
     <div class="vinfo">
       <div class="t"><b>${esc(c.name)}</b><span>${esc(series.code)} ${esc(numLabel(c))}・${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}</span></div>
       ${qtyHtml(c, 'qty vqty')}
     </div>
+    <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
     ${vpriceHtml(c)}
     ${c.official === false
       ? `<p class="vnote"><b>公式未掲載のカード</b>：${esc(c.note ?? '')}<br>${(c.sources ?? []).map((u) => /^https:\/\//.test(u) ? `<a href="${esc(u.split(' ')[0])}" target="_blank" rel="noopener noreferrer">${esc(new URL(u.split(' ')[0]).hostname)}</a>` : '').join('・')}${c.image && c.imageSource ? `<br>画像の出典：${esc(c.imageSource)}` : ''}</p>`
@@ -949,12 +972,13 @@ function drawViewer(id, full = false) {
       <button type="button" class="btn" data-v="prev" ${viewerIndex <= 0 ? 'disabled' : ''}>‹ 前</button>
       <button type="button" class="btn" data-v="next" ${viewerIndex < 0 || viewerIndex >= viewerList.length - 1 ? 'disabled' : ''}>次 ›</button>
     </div>
+    <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-bottom">× 閉じる</button>
   </div>`;
   $viewer.dataset.id = id;
 }
 
 $viewer.addEventListener('click', (e) => {
-  if (e.target === $viewer) { $viewer.close(); return; } // 背景タップで閉じる
+  if (e.target === $viewer || e.target.classList?.contains('vbody')) { $viewer.close(); return; } // 背景（カードの外側）のタップで閉じる
   const id = $viewer.dataset.id;
   const q = e.target.closest('button[data-act]');
   if (q) { countAction(id, q.dataset.act); return; }
@@ -966,8 +990,8 @@ $viewer.addEventListener('click', (e) => {
   else if (b.dataset.v === 'delprice') deletePrice(id, b.dataset.at, b.dataset.src);
   else if (b.dataset.v === 'full') drawViewer(id, true);
   else if (b.dataset.v === 'half') drawViewer(id, false);
-  else if (b.dataset.v === 'prev' && viewerIndex > 0) { viewerIndex--; drawViewer(viewerList[viewerIndex]); }
-  else if (b.dataset.v === 'next' && viewerIndex < viewerList.length - 1) { viewerIndex++; drawViewer(viewerList[viewerIndex]); }
+  else if (b.dataset.v === 'prev' && viewerIndex > 0) { viewerIndex--; drawViewer(viewerList[viewerIndex]); $viewer.scrollTop = 0; }
+  else if (b.dataset.v === 'next' && viewerIndex < viewerList.length - 1) { viewerIndex++; drawViewer(viewerList[viewerIndex]); $viewer.scrollTop = 0; }
 });
 
 // ---------- 拡大画面：買取相場・推移グラフ・価格の記録 ----------
