@@ -6,7 +6,7 @@ import {
   decryptFeed, normalizePassphrase,
 } from './core.js';
 
-export const APP_VERSION = '1.8.1';
+export const APP_VERSION = '1.8.2';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -957,7 +957,7 @@ function drawViewer(id, full = false) {
   const pair = !!(c.image && c.crop);
   // 画像は「使える画面の高さ（セーフエリアを除く）」と横幅の両方に収まる大きさにする（切り取らない）
   $viewer.innerHTML = `<div class="vbody">
-    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${pair ? 216 : 140}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
+    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${140 + (c.variant ? 28 : 0) + (pair ? 50 : 0)}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
     ${c.image && c.crop ? `<button type="button" class="btn vpair" data-v="${full ? 'half' : 'full'}">${full ? `このカード（${esc(numLabel(c))}）だけを表示` : '2枚1組の全体を表示'}</button>` : ''}
     <div class="vinfo">
       <div class="t"><b>${esc(c.name)}</b><span>${esc(series.code)} ${esc(numLabel(c))}・${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}</span></div>
