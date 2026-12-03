@@ -373,3 +373,44 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .warnline { color: var(--danger); font-weight: 700; }
 .keybox { border: 2px solid var(--yellow); background: var(--yellow-soft); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
 .keybox input { text-transform: uppercase; letter-spacing: .05em; font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+/* ---------- 今回の登録（Ver.1.8.3） ---------- */
+.plus { color: #12813a; }
+.minus { color: #c62828; }
+.sdelta { font-size: 11px; font-weight: 700; text-align: center; line-height: 1.2; margin-top: 3px; border-radius: 6px; padding: 2px 0; }
+.sdelta:empty { display: none; }
+.sdelta.plus { background: #e3f5e9; color: #12813a; }
+.sdelta.minus { background: #fdecec; color: #c62828; }
+.sbar { background: #fff8e1; border: 1px solid #f0d98a; border-radius: 12px; padding: 8px 10px; margin: 0 0 10px; display: grid; gap: 4px; font-size: 13px; }
+.sbar .sbt { font-weight: 700; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.sbar .sbt small { font-weight: 400; color: var(--muted); font-size: 11px; }
+.sbar .sbn { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.sbar .sbn b { font-variant-numeric: tabular-nums; }
+.sbar .sblink { border: 0; background: none; padding: 0; font: inherit; color: var(--navy); text-decoration: underline; cursor: pointer; min-height: 0; }
+.sbar .sbbtns { display: flex; gap: 6px; }
+.sbar .sbbtns .btn { flex: 1; min-height: 36px; padding: 4px 8px; font-size: 13px; }
+.chips { display: flex; gap: 6px; }
+.chip { border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 6px 12px; font-size: 13px; min-height: 36px; color: var(--ink); }
+.chip[aria-pressed="true"] { background: #12813a; border-color: #12813a; color: #fff; font-weight: 700; }
+.sdl { font-weight: 700; }
+.histlink { text-align: right; }
+.viewer .vsession { width: 100%; background: var(--card); border-radius: 12px; padding: 8px 12px; display: flex; justify-content: space-between; gap: 8px; font-size: 13px; flex-wrap: wrap; }
+.viewer .vsession b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.viewer.dragging { overflow: hidden; }
+.viewer .vbody { will-change: transform; }
+.hlist { display: grid; gap: 8px; }
+.hitem { display: grid; gap: 2px; background: var(--card); border-radius: 12px; padding: 10px 12px; color: inherit; text-decoration: none; border: 1px solid var(--border); }
+.hitem .hdate { font-size: 12px; color: var(--muted); }
+.hitem .hsum { font-size: 15px; }
+.hitem .hser { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.hgroup h2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.hgroup h2 small { font-size: 12px; font-weight: 400; color: var(--muted); }
+.htable { width: 100%; border-collapse: collapse; font-size: 13px; }
+.htable th, .htable td { padding: 6px 4px; border-bottom: 1px solid var(--border); text-align: right; font-variant-numeric: tabular-nums; }
+.htable th:nth-child(2), .htable td:nth-child(2), .htable th:first-child, .htable td:first-child { text-align: left; }
+.htable td:nth-child(2) { overflow-wrap: anywhere; }
+.htable td.plus, .htable td.minus { font-weight: 700; }
+.hmeta { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; }
+.hmeta dt { color: var(--muted); }
+.hmeta dd { margin: 0; }
+.endlist { margin: 6px 0; padding-left: 1.2em; font-size: 13px; }

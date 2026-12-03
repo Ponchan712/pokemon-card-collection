@@ -22,7 +22,7 @@ export const MAX_COUNT = 9999;
  * カード一覧にないIDの所持情報も消さずに残す（集計対象外）。シリーズの入れ替えや更新で一時的に一覧から外れても失わない。
  */
 export function emptyState() {
-  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {} };
+  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [] };
 }
 
 // ---------- カード一覧 ----------
@@ -134,6 +134,7 @@ export function normalize(text) {
  */
 export function filterCards(cards, state, filter = {}) {
   const own = filter.own ?? 'all';
+  const added = !!filter.added; // 今回の登録で増やしたカードだけ（Ver.1.8.3）
   const rarity = filter.rarity ?? '';
   const q = normalize(filter.q ?? '');
   const qNum = /^\d+$/.test(q) ? parseInt(q, 10) : null;
@@ -143,6 +144,7 @@ export function filterCards(cards, state, filter = {}) {
     if (own === 'missing' && n > 0) return false;
     if (own === 'dupes' && n < 2) return false;
     if (rarity && c.rarity !== rarity) return false;
+    if (added && sessionDelta(state, c.id) <= 0) return false;
     if (q) {
       const name = normalize(c.name);
       const num = normalize(c.number);
@@ -197,6 +199,129 @@ export function clearOwned(state, catalog, seriesCode = null) {
     for (const c of s.cards) delete counts[c.id];
   }
   return { ...state, counts };
+}
+
+// ---------- 今回の登録（Ver.1.8.3） ----------
+//
+// session = { id, startedAt, updatedAt, base: { カード管理ID: 登録前の枚数 } }（登録作業中だけ。なければ null）
+//  - 枚数を変えたカードは、その登録作業で最初に変えたときの枚数を base に残す。今回の増減＝現在の枚数 − base
+//  - 最初に枚数を変えたときに自動で始まり、「今回の登録を終了する」で終わる（アプリを閉じる・日付が変わるだけでは終わらない）
+// history = [{ id, startedAt, endedAt, items: [{ id, series, name, number, before, after, diff }], addedTypes, added, removed }]（新しい順）
+//  - 終了したときの記録だけ。過去の分を推測で作らない。同じ登録作業（session.id）は1回しか記録しない
+
+const HISTORY_MAX = 500;
+const isIso = (v) => typeof v === 'string' && !Number.isNaN(Date.parse(v));
+const newId = () => `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+/** 今回の増減（登録作業がないとき・変えていないカードは 0） */
+export function sessionDelta(state, id) {
+  const base = state.session?.base;
+  if (!base || !Object.prototype.hasOwnProperty.call(base, id)) return 0;
+  return countOf(state, id) - base[id];
+}
+
+/** 枚数を変えたあとの状態に、今回の登録の記録をつける（変わったカードの登録前の枚数を残す。登録作業がなければ始める） */
+export function withSession(prev, next, now = new Date().toISOString()) {
+  const ids = new Set([...Object.keys(prev.counts ?? {}), ...Object.keys(next.counts ?? {})]);
+  const changed = [...ids].filter((id) => countOf(prev, id) !== countOf(next, id));
+  if (!changed.length) return next;
+  const session = prev.session ? { ...prev.session, base: { ...prev.session.base } } : { id: newId(), startedAt: now, base: {} };
+  for (const id of changed) if (!Object.prototype.hasOwnProperty.call(session.base, id)) session.base[id] = countOf(prev, id);
+  session.updatedAt = now;
+  return { ...next, session };
+}
+
+/** 今回の登録の集計（cards を渡すとその範囲だけ）：追加した種類・追加した枚数（増えた分だけ）・減らした枚数・変えた種類 */
+export function sessionStats(state, cards = null) {
+  const base = state.session?.base ?? {};
+  const ids = cards ? cards.map((c) => c.id).filter((id) => Object.prototype.hasOwnProperty.call(base, id)) : Object.keys(base);
+  let addedTypes = 0, added = 0, removed = 0, changedTypes = 0;
+  for (const id of ids) {
+    const d = countOf(state, id) - base[id];
+    if (d > 0) { addedTypes++; added += d; }
+    if (d < 0) removed -= d;
+    if (d !== 0) changedTypes++;
+  }
+  return { active: !!state.session, addedTypes, added, removed, changedTypes, startedAt: state.session?.startedAt ?? null };
+}
+
+/** 今回の登録で枚数が変わったカードの一覧（シリーズ・番号の順） */
+export function sessionItems(state, catalog) {
+  const base = state.session?.base ?? {};
+  const out = [];
+  for (const [id, before] of Object.entries(base)) {
+    const after = countOf(state, id);
+    if (after === before) continue;
+    const c = catalog.byId.get(id);
+    out.push({ id, series: c?.series ?? id.split('-')[0], name: c?.name ?? '', number: c ? (c.numberLabel ?? `${c.number}/${c.numberTotal}`) : id.split('-').slice(1).join('-'), before, after, diff: after - before });
+  }
+  const order = new Map(catalog.series.flatMap((se, i) => se.cards.map((c, j) => [c.id, i * 100000 + j])));
+  return out.sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9) || a.id.localeCompare(b.id));
+}
+
+/**
+ * 今回の登録を終える：変更があれば履歴に1件足し、今回の増減の表示だけを消す（所持枚数は変えない）。
+ * 変更がなければ履歴は作らない。同じ登録作業がすでに履歴にあれば足さない
+ */
+export function endSession(state, catalog, now = new Date().toISOString()) {
+  if (!state.session) return { state, entry: null };
+  const items = sessionItems(state, catalog);
+  const history = state.history ?? [];
+  let entry = null;
+  if (items.length && !history.some((h) => h.id === state.session.id)) {
+    entry = {
+      id: state.session.id, startedAt: state.session.startedAt, endedAt: now, items,
+      addedTypes: items.filter((x) => x.diff > 0).length,
+      added: items.reduce((n, x) => n + Math.max(0, x.diff), 0),
+      removed: items.reduce((n, x) => n + Math.max(0, -x.diff), 0),
+    };
+  }
+  return { state: { ...state, session: null, history: entry ? [entry, ...history].slice(0, HISTORY_MAX) : history }, entry };
+}
+
+/** 履歴1件のシリーズ別集計 */
+export function historySeries(entry) {
+  const m = new Map();
+  for (const x of entry.items) {
+    const r = m.get(x.series) ?? { series: x.series, addedTypes: 0, added: 0, removed: 0, items: 0 };
+    r.items++;
+    if (x.diff > 0) { r.addedTypes++; r.added += x.diff; } else r.removed -= x.diff;
+    m.set(x.series, r);
+  }
+  return [...m.values()];
+}
+
+const okCount = (n) => Number.isInteger(n) && n >= 0 && n <= MAX_COUNT;
+
+/** 保存データ・バックアップの登録作業を確かめる（不正なら null。所持枚数の記録は変えない） */
+export function cleanSession(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.id !== 'string' || !/^[\w-]{1,40}$/.test(raw.id) || !isIso(raw.startedAt)) return null;
+  if (!raw.base || typeof raw.base !== 'object' || Array.isArray(raw.base)) return null;
+  const base = {};
+  for (const [id, n] of Object.entries(raw.base)) if (CARD_ID_RE.test(id) && okCount(n)) base[id] = n;
+  return { id: raw.id, startedAt: raw.startedAt, updatedAt: isIso(raw.updatedAt) ? raw.updatedAt : raw.startedAt, base };
+}
+
+/** 履歴を確かめる（形の正しいものだけ残す。同じ id は1件だけ） */
+export function cleanHistory(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const h of raw) {
+    if (!h || typeof h !== 'object' || typeof h.id !== 'string' || !/^[\w-]{1,40}$/.test(h.id) || seen.has(h.id)) continue;
+    if (!isIso(h.startedAt) || !isIso(h.endedAt) || !Array.isArray(h.items)) continue;
+    const items = [];
+    for (const x of h.items) {
+      if (!x || !CARD_ID_RE.test(x.id ?? '') || !okCount(x.before) || !okCount(x.after) || x.before === x.after) continue;
+      items.push({ id: x.id, series: String(x.series ?? x.id.split('-')[0]).slice(0, 20), name: String(x.name ?? '').slice(0, 80), number: String(x.number ?? '').slice(0, 30), before: x.before, after: x.after, diff: x.after - x.before });
+    }
+    if (!items.length) continue;
+    seen.add(h.id);
+    out.push({ id: h.id, startedAt: h.startedAt, endedAt: h.endedAt, items,
+      addedTypes: items.filter((x) => x.diff > 0).length, added: items.reduce((n, x) => n + Math.max(0, x.diff), 0), removed: items.reduce((n, x) => n + Math.max(0, -x.diff), 0) });
+  }
+  return out.sort((a, b) => b.endedAt.localeCompare(a.endedAt)).slice(0, HISTORY_MAX);
 }
 
 // ---------- 買取相場（Ver.1.7.0） ----------
@@ -421,6 +546,9 @@ export function exportBackup(state, catalog) {
       },
       counts: sortedCounts(state),
       ...(Object.keys(state.prices ?? {}).length ? { prices: state.prices } : {}),
+      // 今回の登録（途中の状態）とカード登録履歴（Ver.1.8.3）
+      ...(state.session ? { session: state.session } : {}),
+      ...((state.history ?? []).length ? { history: state.history } : {}),
     },
     null,
     1,
@@ -491,7 +619,14 @@ export function parseBackup(text, catalog) {
     const n = (o) => Object.values(o).reduce((a, l) => a + (Array.isArray(l) ? l.length : 0), 0);
     if (n(prices) !== n(raw.prices) || Object.keys(prices).length !== Object.keys(raw.prices).length) throw new Error('バックアップの中身が壊れています（買取価格の記録に正しくない値があります）。');
   }
-  const state = { ...emptyState(), counts, prices: prices ?? {} };
+  // 登録履歴・登録途中の状態（Ver.1.8.3 から。旧形式のバックアップにはない → history は null＝端末の履歴を残す）
+  let history = null, session = null;
+  if (raw.history !== undefined) {
+    if (!Array.isArray(raw.history)) throw new Error('バックアップの中身が壊れています（カード登録履歴）。');
+    history = cleanHistory(raw.history);
+  }
+  if (raw.session !== undefined && raw.session !== null) session = cleanSession(raw.session);
+  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [] };
   const ids = Object.keys(counts);
   const known = ids.filter((id) => catalog.byId.has(id));
   return {
@@ -505,6 +640,8 @@ export function parseBackup(text, catalog) {
     exportedAt: typeof raw.exportedAt === 'string' ? raw.exportedAt : null,
     prices,
     priceCount: prices ? Object.values(prices).reduce((a, l) => a + l.length, 0) : 0,
+    history,
+    session,
   };
 }
 
@@ -518,7 +655,7 @@ export function upgradeState(raw) {
     if (!raw.counts || typeof raw.counts !== 'object' || Array.isArray(raw.counts)) return null;
     const counts = {};
     for (const [k, v] of Object.entries(raw.counts)) if (CARD_ID_RE.test(k) && Number.isInteger(v) && v > 0 && v <= MAX_COUNT) counts[k] = v;
-    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices) };
+    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history) };
   }
   if (raw.version > FORMAT_VERSION) return null; // 新しい版のデータは読まない（壊さない）
   if (!raw.owned || typeof raw.owned !== 'object' || Array.isArray(raw.owned)) return null;
@@ -542,7 +679,7 @@ export function pickState(cands) {
   if (!v2) return top;
   const counts = {};
   for (const id of Object.keys(top.counts)) counts[id] = Math.max(1, countOf(v2, id));
-  return { ...top, counts, prices: v2.prices ?? {} };
+  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [] };
 }
 
 /** 端末に保存する形。古い版（Ver.1.5.1まで）の画面でも所持・未所持が読めるよう owned も書く */

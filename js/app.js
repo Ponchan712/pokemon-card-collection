@@ -4,9 +4,10 @@ import {
   filterCards, raritiesOf, rarityStats, allCards, exportBackup, parseBackup, orphanIds, MAX_COUNT,
   priceInfo, priceHistory, valueStats, sortCards, parsePrice, addPrice, removePrice, parseFeed,
   decryptFeed, normalizePassphrase,
+  withSession, sessionDelta, sessionStats, sessionItems, endSession, historySeries, statsOf,
 } from './core.js';
 
-export const APP_VERSION = '1.8.2';
+export const APP_VERSION = '1.8.3';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -547,12 +548,20 @@ function route() {
   // #/s/シリーズコード（all＝全シリーズ）。?r=レアリティ で、そのレアリティに絞り込んで開く
   const m = h.match(/^\/s\/([^/?]+)(?:\?r=([^&]*))?$/);
   if ($viewer.open) $viewer.close();
+  $back.setAttribute('href', '#/');
   document.querySelectorAll('.tabbar a').forEach((a) => a.removeAttribute('aria-current'));
+  const hm = h.match(/^\/history(?:\/([\w-]+))?$/);
   const code = m ? decodeURIComponent(m[1]) : null;
   if (m && (code === ALL || catalog.series.some((s) => s.code === code))) {
     if (m[2] !== undefined) filters[code] = { own: 'all', rarity: decodeURIComponent(m[2]), q: '', sort: filters[code]?.sort ?? 'number' };
     renderList(code);
     document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
+  } else if (h === '/session') {
+    renderSessionPage();
+    document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
+  } else if (hm) {
+    if (hm[1]) renderHistoryDetail(hm[1]); else renderHistory();
+    document.querySelector('.tabbar a[data-tab="settings"]').setAttribute('aria-current', 'page');
   } else if (h === '/settings') {
     renderSettings();
     document.querySelector('.tabbar a[data-tab="settings"]').setAttribute('aria-current', 'page');
@@ -584,6 +593,7 @@ function renderHome() {
           <div class="btns"><a class="btn primary" href="#/settings">保存・設定へ</a></div></section>`;
   }
   $main.innerHTML = `${guide}
+    <div id="sbarwrap">${sessionBarHtml(allCards(catalog), ALL)}</div>
     <section class="panel overall" aria-label="全シリーズの集計">
       <div class="note" style="color:#dfe6f5">全シリーズのコンプリート率</div>
       <div class="rate" data-test="total-rate">${pct(t.rate)}<small>%</small></div>
@@ -610,6 +620,7 @@ function renderHome() {
             <div class="bar" role="progressbar" aria-label="${esc(s.name)}の達成率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${st.rate}"><span style="width:${st.rate}%"></span></div>
             <div class="note sub" data-test="sub">${st.complete ? '<span class="complete">★ COMPLETE</span>' : `未所持 <b data-test="missing">${st.missing}</b> 種類`}・計 <b data-test="copies">${fmt(st.copies)}</b> 枚・重複 <b data-test="dupes">${fmt(st.dupes)}</b> 枚</div>
             <div class="note sub">${valueLineHtml(valueStats(state, feed, s.cards), 'sval')}</div>
+            ${seriesSessionHtml(s)}
           </div>
           <span class="chev" aria-hidden="true">›</span>
         </a>`;
@@ -623,6 +634,7 @@ function renderHome() {
       <div id="rtable">${rarityTableHtml(rarityScope)}</div>
       <p class="note">項目をタップすると、そのレアリティのカード一覧を開きます。達成率は所持種類数÷全種類数（重複は数えません）。</p>
     </section>
+    <p class="note histlink"><a href="#/history" data-test="histlink">カード登録履歴 ›</a></p>
     ${orphans ? `<p class="note">※ 現在のカード一覧にないカード管理IDの所持記録が ${orphans} 件あります（集計対象外として保持しています）。</p>` : ''}
   `;
   $main.querySelectorAll('[data-rscope]').forEach((b) => b.addEventListener('click', () => {
@@ -762,8 +774,15 @@ function cellHtml(c) {
     <div class="meta"><span>${listSeries?.code === ALL ? `${esc(c.series)} ` : ''}${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
     <div class="cname" title="${esc(c.name)}">${esc(c.name)}</div>
     ${qtyHtml(c)}
+    ${deltaHtml(c)}
     ${evalHtml(c)}
   </div>`;
+}
+
+/** 今回の増減（変えていないカードは何も表示しない）：増えたら緑の「今回 ＋2枚」、減ったら赤の「今回 －1枚」 */
+function deltaHtml(c) {
+  const d = sessionDelta(state, c.id);
+  return `<div class="sdelta${d > 0 ? ' plus' : d < 0 ? ' minus' : ''}" data-test="sdelta">${d ? `今回 ${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}枚` : ''}</div>`;
 }
 
 /** 枚数を変えたカードだけを書き換える（一覧を作り直さないので、スクロール位置はそのまま） */
@@ -775,6 +794,7 @@ function updateCell(id) {
   el.classList.toggle('dupe', n > 1);
   const c = catalog.byId.get(id);
   el.querySelector('.qty').outerHTML = qtyHtml(c);
+  el.querySelector('.sdelta').outerHTML = deltaHtml(c);
   el.querySelector('.pr').outerHTML = priceHtml(c);
   el.querySelector('.ev').outerHTML = evalHtml(c);
 }
@@ -787,8 +807,12 @@ function listHeadHtml(st) {
 }
 
 function updateListHead() {
+  const sb = $main.querySelector('#sbarwrap');
+  if (sb) sb.innerHTML = sessionBarHtml(listSeries ? listSeries.cards : allCards(catalog), listSeries ? listSeries.code : ALL);
   const head = $main.querySelector('.listhead');
   if (!head || !listSeries) return;
+  const af = $main.querySelector('#addedf');
+  if (af) af.textContent = addedLabel(listSeries.cards);
   head.innerHTML = listHeadHtml(seriesStats(state, listSeries));
   const rt = $main.querySelector('.rlist');
   if (rt) rt.outerHTML = rarityTableHtml(listSeries.code);
@@ -796,6 +820,146 @@ function updateListHead() {
 
 /** 表示中のカード一覧（シリーズ または 全シリーズ） */
 let listSeries = null;
+let listDraw = null;
+
+// ---------- 今回の登録（Ver.1.8.3） ----------
+
+const addedLabel = (cards) => { const n = sessionStats(state, cards).addedTypes; return `今回追加${n ? `（${n}）` : ''}`; };
+const dtShort = (iso) => new Date(iso).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const dtFull = (iso) => new Date(iso).toLocaleString('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+/** 今回の登録状況（コンパクトな1枠）。今回変えたカードがなければ表示しない */
+function sessionBarHtml(cards, scope) {
+  const st = sessionStats(state, cards);
+  if (!st.changedTypes) return '';
+  const copies = statsOf(state, cards).copies;
+  return `<section class="sbar" data-test="sbar" aria-label="今回の登録状況">
+    <div class="sbt">今回の登録${scope === ALL ? '' : `（${esc(scope)}）`}<small>${esc(dtShort(st.startedAt))} から</small></div>
+    <div class="sbn"><button type="button" class="sblink" data-sb="added" data-test="sb-types">追加 <b data-k="types">${fmt(st.addedTypes)}</b> 種類</button>
+      <span class="plus">＋<b data-k="added">${fmt(st.added)}</b> 枚</span>${st.removed ? `<span class="minus">減少 <b data-k="removed">${fmt(st.removed)}</b> 枚</span>` : ''}
+      <span>総所持 <b data-k="copies">${fmt(copies)}</b> 枚</span></div>
+    <div class="sbbtns"><button type="button" class="btn" data-sb="added">今回追加を見る</button><button type="button" class="btn" data-sb="end" data-test="sb-end">今回の登録を終了する</button></div>
+  </section>`;
+}
+
+/** ホームのシリーズ別：今回の追加（変えたシリーズだけ） */
+function seriesSessionHtml(s) {
+  const st = sessionStats(state, s.cards);
+  if (!st.changedTypes) return '';
+  const parts = [st.added ? `<span class="plus">＋${fmt(st.added)}枚（${fmt(st.addedTypes)}種類）</span>` : '', st.removed ? `<span class="minus">－${fmt(st.removed)}枚</span>` : ''].filter(Boolean);
+  return `<div class="note sub sdl" data-test="series-session">今回 ${parts.join(' ')}</div>`;
+}
+
+// 今回の登録状況の操作（ホーム・一覧で共通）
+$main.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-sb]');
+  if (!b) return;
+  e.preventDefault();
+  if (b.dataset.sb === 'end') { endFlow(); return; }
+  // 今回追加を見る：一覧ではその場で絞り込み、ホームでは全シリーズの「今回の登録」画面
+  if (listSeries && listDraw && $main.querySelector('#addedf')) {
+    const f = filters[listSeries.code];
+    f.added = true;
+    $main.querySelector('#addedf').setAttribute('aria-pressed', 'true');
+    listDraw();
+    $main.querySelector('#grid')?.scrollIntoView({ block: 'start' });
+  } else location.hash = '#/session';
+});
+
+/** 今回の登録を終了する：内容を確認してから履歴に保存し、今回の増減の表示だけを消す（所持枚数は変えない） */
+async function endFlow() {
+  const st = sessionStats(state);
+  const items = sessionItems(state, catalog);
+  const bySeries = catalog.series.map((s) => [s, sessionStats(state, s.cards)]).filter(([, x]) => x.changedTypes);
+  const ok = await confirmDialog({
+    title: '今回の登録を終了しますか？',
+    body: items.length
+      ? `<p data-test="end-sum">追加 <b>${fmt(st.addedTypes)}</b> 種類・<b class="plus">＋${fmt(st.added)}</b> 枚${st.removed ? `・減少 <b class="minus">${fmt(st.removed)}</b> 枚` : ''}</p>
+        <ul class="endlist">${bySeries.map(([s, x]) => `<li>${esc(s.code)} ${esc(s.name)}：追加 ${x.addedTypes} 種類・＋${x.added} 枚${x.removed ? `・減少 ${x.removed} 枚` : ''}</li>`).join('')}</ul>
+        <p class="note">この内容を「カード登録履歴」に保存し、今回の増減の表示を消します。所持枚数は変わりません。次に枚数を変えると、新しい登録が始まります。</p>`
+      : '<p>今回の登録で変わったカードはありません（増やして元に戻した場合など）。履歴は作らずに終了します。</p>',
+    ok: '終了する',
+  });
+  if (!ok) return;
+  const r = endSession(state, catalog);
+  state = r.state;
+  await persist();
+  toast(r.entry ? '今回の登録を終了し、履歴に保存しました' : '今回の登録を終了しました（変更がないため履歴は作成していません）');
+  route();
+}
+
+/** 今回の登録（全シリーズ）：変えたカードの一覧 */
+function renderSessionPage() {
+  $title.textContent = '今回の登録';
+  $back.classList.remove('hidden');
+  const items = sessionItems(state, catalog);
+  const st = sessionStats(state);
+  $main.innerHTML = items.length
+    ? `<div id="sbarwrap">${sessionBarHtml(allCards(catalog), ALL)}</div>${itemsBySeriesHtml(items, true)}`
+    : '<section class="panel"><p>今回の登録で変えたカードはまだありません。カード一覧の＋で枚数を増やすと、ここに表示されます。</p><p class="note"><a href="#/history">カード登録履歴 ›</a></p></section>';
+  void st;
+}
+
+/** 変えたカードの一覧（シリーズごと）。live＝今回の登録（シリーズの一覧へのリンクつき） */
+function itemsBySeriesHtml(items, live = false) {
+  const groups = new Map();
+  for (const x of items) (groups.get(x.series) ?? groups.set(x.series, []).get(x.series)).push(x);
+  return [...groups].map(([code, list]) => {
+    const se = catalog.series.find((s) => s.code === code);
+    const add = list.filter((x) => x.diff > 0);
+    return `<section class="panel hgroup" data-series="${esc(code)}">
+      <h2>${esc(code)} ${esc(se?.name ?? '')}<small>追加 ${add.length} 種類・＋${add.reduce((n, x) => n + x.diff, 0)} 枚${list.some((x) => x.diff < 0) ? `・減少 ${list.reduce((n, x) => n + Math.max(0, -x.diff), 0)} 枚` : ''}</small></h2>
+      <table class="htable"><thead><tr><th>番号</th><th>カード名</th><th>前</th><th>後</th><th>増減</th></tr></thead><tbody>
+      ${list.map((x) => `<tr data-id="${esc(x.id)}"><td>${esc(x.number)}</td><td>${esc(x.name || x.id)}</td><td>${x.before}</td><td>${x.after}</td><td class="${x.diff > 0 ? 'plus' : 'minus'}">${x.diff > 0 ? '＋' : '－'}${Math.abs(x.diff)}</td></tr>`).join('')}
+      </tbody></table>
+      ${live && se ? `<p class="note"><a href="#/s/${encodeURIComponent(code)}" data-added="${esc(code)}">${esc(code)} の一覧で「今回追加」を見る ›</a></p>` : ''}
+    </section>`;
+  }).join('');
+}
+// 「○○の一覧で今回追加を見る」：絞り込みを付けて開く
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[data-added]');
+  if (!a) return;
+  const code = a.dataset.added;
+  filters[code] = { ...(filters[code] ?? { own: 'all', rarity: '', q: '', sort: 'number' }), added: true };
+});
+
+let historySeriesFilter = '';
+/** カード登録履歴（閲覧だけ。所持枚数は変えない） */
+function renderHistory() {
+  $title.textContent = 'カード登録履歴';
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', '#/settings');
+  const hist = state.history ?? [];
+  const sf = historySeriesFilter;
+  const rows = hist.map((h) => ({ h, ser: historySeries(h) })).filter(({ ser }) => !sf || ser.some((x) => x.series === sf));
+  $main.innerHTML = `<section class="panel">
+      <p class="note">「今回の登録を終了する」で保存した登録の記録です（新しい順）。タップすると、どのカードを何枚変えたかを確認できます。ここでは所持枚数は変わりません。</p>
+      <label class="fld">シリーズ<select id="hseries"><option value="">全シリーズ</option>${catalog.series.map((s) => `<option value="${esc(s.code)}"${sf === s.code ? ' selected' : ''}>${esc(s.code)} ${esc(s.name)}</option>`).join('')}</select></label>
+    </section>
+    ${rows.length ? `<div class="hlist" data-test="hlist">${rows.map(({ h, ser }) => {
+      const sx = sf ? ser.filter((x) => x.series === sf) : ser;
+      const t = sx.reduce((a, x) => ({ addedTypes: a.addedTypes + x.addedTypes, added: a.added + x.added, removed: a.removed + x.removed }), { addedTypes: 0, added: 0, removed: 0 });
+      return `<a class="hitem" href="#/history/${esc(h.id)}" data-test="hitem">
+        <div class="hdate">${esc(dtFull(h.startedAt))} 〜 ${esc(dtShort(h.endedAt))}</div>
+        <div class="hsum">追加 <b>${t.addedTypes}</b> 種類・<span class="plus">＋${t.added} 枚</span>${t.removed ? ` <span class="minus">減少 ${t.removed} 枚</span>` : ''}</div>
+        <div class="hser">${sx.map((x) => `${esc(x.series)} ＋${x.added}${x.removed ? `／－${x.removed}` : ''}`).join('・')}</div>
+      </a>`;
+    }).join('')}</div>` : `<section class="panel"><p data-test="hempty">${hist.length ? 'このシリーズの登録履歴はありません。' : 'まだ登録履歴はありません。カードの枚数を変えたあと「今回の登録を終了する」を押すと、ここに記録されます。'}</p></section>`}`;
+  $main.querySelector('#hseries').addEventListener('change', (e) => { historySeriesFilter = e.target.value; renderHistory(); });
+}
+
+function renderHistoryDetail(id) {
+  const h = (state.history ?? []).find((x) => x.id === id);
+  $title.textContent = '登録の内容';
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', '#/history');
+  if (!h) { $main.innerHTML = '<section class="panel"><p>この登録履歴は見つかりません。</p><p><a href="#/history">カード登録履歴へ ›</a></p></section>'; return; }
+  $main.innerHTML = `<section class="panel" data-test="hdetail">
+      <dl class="hmeta"><dt>開始</dt><dd>${esc(dtFull(h.startedAt))}</dd><dt>終了</dt><dd>${esc(dtFull(h.endedAt))}</dd>
+      <dt>追加</dt><dd><b>${h.addedTypes}</b> 種類・<span class="plus">＋${h.added} 枚</span></dd>${h.removed ? `<dt>減少</dt><dd class="minus">${h.removed} 枚</dd>` : ''}</dl>
+    </section>${itemsBySeriesHtml(h.items)}`;
+}
 
 function renderList(code) {
   const series = scopeSeries(code);
@@ -808,6 +972,7 @@ function renderList(code) {
   if (f.rarity && !rarities.includes(f.rarity)) f.rarity = '';
   $main.innerHTML = `
     <div class="listhead">${listHeadHtml(seriesStats(state, series))}</div>
+    <div id="sbarwrap">${sessionBarHtml(series.cards, code)}</div>
     <details class="rdetails"><summary>レアリティ別の集計</summary>${rarityTableHtml(code)}</details>
     <div class="controls">
       <div class="seg" role="group" aria-label="表示するカード">
@@ -816,6 +981,7 @@ function renderList(code) {
         <button type="button" data-own="missing" aria-pressed="${f.own === 'missing'}">未所持</button>
         <button type="button" data-own="dupes" aria-pressed="${f.own === 'dupes'}">重複あり</button>
       </div>
+      <div class="chips"><button type="button" id="addedf" class="chip" aria-pressed="${!!f.added}">${addedLabel(series.cards)}</button></div>
       <div class="row2">
         <select id="rarity" aria-label="レアリティで絞り込み">
           <option value="">全レアリティ</option>
@@ -841,6 +1007,12 @@ function renderList(code) {
     $grid.innerHTML = list.length ? list.map(cellHtml).join('') : '<p class="empty">該当するカードはありません</p>';
   };
   draw();
+  listDraw = draw;
+  $main.querySelector('#addedf').addEventListener('click', (e) => {
+    f.added = !f.added;
+    e.currentTarget.setAttribute('aria-pressed', String(f.added));
+    draw();
+  });
 
   $main.querySelectorAll('.controls .seg button').forEach((b) => b.addEventListener('click', () => {
     f.own = b.dataset.own;
@@ -875,7 +1047,7 @@ async function countAction(id, act) {
 function applyCount(id, n) {
   if (n === countOf(state, id)) return;
   try {
-    state = setCount(state, id, n);
+    state = withSession(state, setCount(state, id, n)); // 今回の登録の増減も同時に記録（同じ保存データなので食い違わない）
   } catch (err) {
     toast(err.message, true); // 不正な値は保存しない
     return;
@@ -941,6 +1113,65 @@ $viewer.addEventListener('close', () => {
   requestAnimationFrame(() => { if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y); });
 });
 
+/** 拡大画面：今回の増減（登録前 → 今回 → 現在）。変えていないカードは表示しない */
+function vsessionHtml(c) {
+  const d = sessionDelta(state, c.id);
+  if (!d) return '';
+  const now = countOf(state, c.id);
+  return `<div class="vsession" data-test="vsession"><span>登録前 <b>${fmt(now - d)}</b>枚</span><span class="${d > 0 ? 'plus' : 'minus'}">今回 <b>${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}</b>枚</span><span>現在 <b>${fmt(now)}</b>枚</span></div>`;
+}
+
+// 下スワイプで拡大画面を閉じる（Ver.1.8.3）
+// - カード画像（またはその上の余白）から下へ引いたときだけ。画面がいちばん上までスクロールされているときに限る（途中なら通常のスクロール）
+// - ボタン・枚数・価格推移グラフなどから始めた操作、上・横方向の操作は対象外
+// - 一定の距離か速さを超えたら閉じ、短いときは元の位置に戻す
+const swipe = { st: null };
+function vbodyEl() { return $viewer.querySelector('.vbody'); }
+$viewer.addEventListener('touchstart', (e) => {
+  swipe.st = null;
+  if (e.touches.length !== 1 || $viewer.scrollTop > 2) return;
+  const t = e.touches[0];
+  const wb = $viewer.querySelector('.vimgwrap')?.getBoundingClientRect().bottom ?? 0;
+  if (t.clientY > wb || e.target.closest('button, a, input, select, .qty, .vprice, .chart')) return;
+  const now = performance.now();
+  swipe.st = { x: t.clientX, y: t.clientY, dy: 0, active: false, lastY: t.clientY, lastT: now, v: 0 };
+}, { passive: true });
+$viewer.addEventListener('touchmove', (e) => {
+  const sw = swipe.st;
+  if (!sw) return;
+  const t = e.touches[0];
+  const dx = t.clientX - sw.x, dy = t.clientY - sw.y;
+  if (!sw.active) {
+    if (Math.abs(dy) < 8 && Math.abs(dx) < 8) return;
+    if (dy <= 0 || Math.abs(dx) > Math.abs(dy) || $viewer.scrollTop > 2) { swipe.st = null; return; }
+    sw.active = true;
+    $viewer.classList.add('dragging');
+  }
+  e.preventDefault(); // 下へ引いている間は画面のスクロール（iPhone の引っぱり）をさせない
+  const now = performance.now();
+  sw.v = (t.clientY - sw.lastY) / Math.max(1, now - sw.lastT);
+  sw.lastY = t.clientY; sw.lastT = now; sw.dy = dy;
+  const b = vbodyEl();
+  if (b) { b.style.transition = 'none'; b.style.transform = `translateY(${dy}px)`; b.style.opacity = String(Math.max(0.35, 1 - dy / 900)); }
+}, { passive: false });
+function swipeEnd() {
+  const sw = swipe.st;
+  swipe.st = null;
+  if (!sw?.active) return;
+  $viewer.classList.remove('dragging');
+  const b = vbodyEl();
+  const limit = Math.min(140, $viewer.clientHeight * 0.18);
+  if (sw.dy > limit || (sw.v > 0.45 && sw.dy > 50)) {
+    if (b) { b.style.transition = 'transform .18s ease-in, opacity .18s'; b.style.transform = `translateY(${$viewer.clientHeight}px)`; b.style.opacity = '0'; }
+    $viewer.dataset.swiped = '1';
+    setTimeout(() => { if ($viewer.open) $viewer.close(); }, 180);
+  } else if (b) {
+    b.style.transition = 'transform .2s ease-out, opacity .2s'; b.style.transform = ''; b.style.opacity = '';
+  }
+}
+$viewer.addEventListener('touchend', swipeEnd);
+$viewer.addEventListener('touchcancel', swipeEnd);
+
 /** 拡大画面で見せる範囲の縦横比（幅÷高さ）。2枚1組の片側は半分。画像の大きさが分からないときはカードの標準比 63:88 */
 function viewerAspect(c, full) {
   const sz = c.image && c.imageSize;
@@ -957,12 +1188,13 @@ function drawViewer(id, full = false) {
   const pair = !!(c.image && c.crop);
   // 画像は「使える画面の高さ（セーフエリアを除く）」と横幅の両方に収まる大きさにする（切り取らない）
   $viewer.innerHTML = `<div class="vbody">
-    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${140 + (c.variant ? 28 : 0) + (pair ? 50 : 0)}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
+    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${140 + (c.variant ? 28 : 0) + (pair ? 50 : 0) + 46}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
     ${c.image && c.crop ? `<button type="button" class="btn vpair" data-v="${full ? 'half' : 'full'}">${full ? `このカード（${esc(numLabel(c))}）だけを表示` : '2枚1組の全体を表示'}</button>` : ''}
     <div class="vinfo">
       <div class="t"><b>${esc(c.name)}</b><span>${esc(series.code)} ${esc(numLabel(c))}・${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}</span></div>
       ${qtyHtml(c, 'qty vqty')}
     </div>
+    ${vsessionHtml(c)}
     <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
     ${vpriceHtml(c)}
     ${c.official === false
@@ -972,7 +1204,6 @@ function drawViewer(id, full = false) {
       <button type="button" class="btn" data-v="prev" ${viewerIndex <= 0 ? 'disabled' : ''}>‹ 前</button>
       <button type="button" class="btn" data-v="next" ${viewerIndex < 0 || viewerIndex >= viewerList.length - 1 ? 'disabled' : ''}>次 ›</button>
     </div>
-    <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-bottom">× 閉じる</button>
   </div>`;
   $viewer.dataset.id = id;
 }
@@ -1195,6 +1426,11 @@ function renderSettings() {
       </details>
     </section>
     <section class="panel">
+      <h2>カード登録履歴</h2>
+      <p class="note">「今回の登録を終了する」で保存した登録の記録：<b data-test="histcount">${(state.history ?? []).length}</b> 件${sessionStats(state).changedTypes ? '（ほかに登録途中の内容があります）' : ''}</p>
+      <div class="btns"><a class="btn" href="#/history" data-test="histbtn">登録履歴を見る</a>${sessionStats(state).changedTypes ? '<a class="btn" href="#/session">今回の登録を見る</a>' : ''}</div>
+    </section>
+    <section class="panel">
       <h2>バックアップ</h2>
       <p class="note">所持枚数はこの端末のブラウザ内に自動保存されます（端末間の同期はありません）。iPhoneでは、Safariで開いたページとホーム画面のアプリは保存場所が別です。定期的にバックアップを保存してください。</p>
       <div class="btns">
@@ -1386,13 +1622,15 @@ async function doImport(e) {
       <p>形式：${parsed.format === 1 ? '<b data-test="fmt">旧形式（所持チェックのみ）</b>…所持のカードは1枚として読み込みます' : '<b data-test="fmt">所持枚数つき</b>'}</p>
       <p>所持済み：<b>${parsed.knownCount}</b> 種類・計 <b>${parsed.copies}</b> 枚（重複 ${parsed.dupes} 枚）${parsed.unknownCount ? `<br>ほかに現在の一覧にないカード ${parsed.unknownCount} 件（集計対象外として保持）` : ''}</p>
       <p>買取価格の記録：${parsed.prices ? `<b data-test="bkprices">${parsed.priceCount}</b> 件（この端末の記録と置き換えます）` : 'なし（この端末の記録はそのまま残します）'}</p>
+      <p>カード登録履歴：${parsed.history ? `<b data-test="bkhistory">${parsed.history.length}</b> 件（この端末の履歴と置き換えます）` : 'なし（この端末の履歴はそのまま残します）'}${parsed.session ? '・登録途中の状態あり' : ''}</p>
       <p class="warn">現在の所持データ（${cur.owned} 種類・計 ${cur.copies} 枚）は、このバックアップの内容に置き換わります。</p>`,
     ok: '復元する',
     danger: true,
   });
   if (!ok) return;
   await store.keepHistory(state, 'restore');
-  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, updatedAt: state.updatedAt };
+  // 登録履歴は、バックアップにあれば置き換え、なければこの端末の履歴を残す。登録途中の状態はバックアップのもの（なければ新しく始める）
+  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, updatedAt: state.updatedAt };
   await persist();
   toast('バックアップから復元しました');
   renderSettings();
@@ -1408,7 +1646,7 @@ async function doClear() {
   });
   if (!ok) return;
   await store.keepHistory(state, 'clear');
-  state = clearOwned(state, catalog);
+  state = withSession(state, clearOwned(state, catalog));
   await persist();
   toast('所持データをすべて解除しました');
   renderSettings();
