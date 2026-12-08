@@ -3,7 +3,7 @@
 // - カード画像・パッケージ画像：保存済みならそれを使う（cache-first）。画像キャッシュは版をまたいで残す
 // - 所持データは IndexedDB/localStorage にあり、ここでは扱わない（キャッシュ削除・更新でも消えない）
 // - 買取相場データ（data/prices.json）はアプリ本体と別：ここでは保存せず、アプリが最後に正常取得したものを端末内（IndexedDB）に残す
-const VERSION = 'v1.9.3';
+const VERSION = 'v2.0.0';
 const APP_CACHE = `pcc-app-${VERSION}`;
 const IMAGE_CACHE = 'pcc-images';
 const CORE = [
@@ -13,6 +13,7 @@ const CORE = [
   './js/app.js',
   './js/core.js',
   './data/cards.json',
+  './data/boxes.json',
   './manifest.webmanifest',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',

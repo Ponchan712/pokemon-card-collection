@@ -507,3 +507,41 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .wcell .wown b { font-size: 14px; color: var(--ink); font-variant-numeric: tabular-nums; }
 .wcell .wown.on { color: var(--green-ink); font-weight: 700; }
 .wcell .wown.on b { color: var(--green-ink); }
+
+/* ---------- Ver.2.0.0：右上の保存・設定・3つのタブ ---------- */
+.gear { color: #fff; display: flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; margin-right: -8px; border-radius: 50%; }
+.gear[aria-current="page"] { background: rgba(255,255,255,.16); }
+.tabbar .label { white-space: nowrap; font-size: clamp(10.5px, 3.1vw, 12px); letter-spacing: -.01em; }
+/* ---------- BOXコレクション（Ver.2.0.0） ---------- */
+/* スマートフォンは2列、広い画面は列を増やす（カードの3列表示はそのまま） */
+.bgrid { display: grid; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (min-width: 560px) { .bgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; } }
+@media (min-width: 800px) { .bgrid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (min-width: 1020px) { .bgrid { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+@media (min-width: 1240px) { .bgrid { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+/* 写真の枠は横4：縦3・白い背景。写真は縦横比を保って全体を収める（引き伸ばし・切り落としなし） */
+.bcell .zoom { background: #fff; padding: 6px; }
+.bimg { aspect-ratio: 4 / 3; width: 100%; display: flex; align-items: center; justify-content: center; background: #fff; overflow: hidden; }
+.bimg img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; display: block; }
+.bnoimg { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 8px; text-align: center; border: 1.5px dashed var(--border); border-radius: 8px; background: #f7f8fb; color: var(--muted); }
+.bnoimg b { font-size: 13px; }
+.bnoimg small { font-size: 11px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; color: var(--ink); }
+/* 商品名は2行まで（長い名前も読みやすく、高さをそろえて2列の整列を保つ） */
+.bcell .bname { font-size: 13px; font-weight: 700; line-height: 1.35; padding: 0 6px; min-height: 2.7em; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.bcell .meta span { overflow: hidden; text-overflow: ellipsis; }
+.bcell .qty { margin-top: auto; }
+.bsum .bstats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; text-align: center; }
+.bsum .bstats b { display: block; font-size: clamp(17px, 5.2vw, 24px); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.bsum .bstats span { font-size: 12px; color: var(--muted); }
+.tassets { display: grid; gap: 4px; padding: 12px 16px; }
+.tassets .tarow { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 14px; }
+.tassets .tarow b { font-variant-numeric: tabular-nums; }
+.tassets .tarow.total { border-top: 1px solid var(--border); padding-top: 6px; font-weight: 700; }
+.tassets .tarow.total b { font-size: 18px; }
+#bq { width: 100%; min-height: 44px; font-size: 16px; border: 1.5px solid var(--border); border-radius: 12px; padding: 8px 10px; background: var(--card); -webkit-appearance: none; appearance: none; }
+.viewer .bvimg { background: #fff; display: flex; align-items: center; justify-content: center; }
+.viewer .bvimg > img { max-height: var(--vimgh); }
+.viewer .bvimg .bnoimg { aspect-ratio: 4 / 3; min-height: 160px; }
+.viewer .bvinfo .hmeta { font-size: 14px; }
+.btable td:first-child { overflow-wrap: anywhere; }
+.btable th:nth-child(2), .btable td:nth-child(2) { text-align: right; }

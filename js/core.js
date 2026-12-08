@@ -22,7 +22,7 @@ export const MAX_COUNT = 9999;
  * カード一覧にないIDの所持情報も消さずに残す（集計対象外）。シリーズの入れ替えや更新で一時的に一覧から外れても失わない。
  */
 export function emptyState() {
-  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [], collectionAdds: [], wants: {} };
+  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [], collectionAdds: [], wants: {}, boxes: emptyBoxes() };
 }
 
 // ---------- カード一覧 ----------
@@ -430,6 +430,98 @@ export function sortWants(cards, state, feed, mode = 'series') {
   return list.map((x) => x.c);
 }
 
+// ---------- BOXコレクション（Ver.2.0.0） ----------
+//
+// state.boxes = { counts: { 商品ID: 所持箱数 }, prices: { 商品ID: [買取価格の記録] }, session: 今回の登録, history: BOX登録履歴 }
+//  - シュリンク付き未開封BOXだけを管理する（開封済み・購入価格などは持たない）
+//  - 商品ID（BOX-M7 など）はカードの管理IDと別。保存場所も state.boxes に分ける（カードの集計・履歴と混ざらない）
+//  - 中身の形はカードと同じ（counts・prices・session・history）なので、集計・登録履歴・価格の処理をカードと共用する
+
+export const BOX_ID_RE = /^BOX-[A-Za-z0-9]+(?:-\d+)?$/;
+export const emptyBoxes = () => ({ counts: {}, prices: {}, session: null, history: [] });
+
+/**
+ * boxes.json を画面で使う形に整える：発売日の新しい順（同じ日は公式の掲載順、発売日不明は最後）。
+ * カードと同じ処理を使えるよう、世代を series、商品コードを番号として持たせる
+ */
+export function prepareBoxes(raw) {
+  if (!raw || !Array.isArray(raw.boxes) || !Array.isArray(raw.eras)) throw new Error('BOXデータの形式が正しくありません。');
+  const ids = new Set();
+  const boxes = raw.boxes.map((b, i) => {
+    if (!BOX_ID_RE.test(b.id ?? '') || !b.name || !b.era) throw new Error(`BOX「${b.id ?? '?'}」のデータが壊れています。`);
+    if (ids.has(b.id)) throw new Error(`BOXの商品ID「${b.id}」が重複しています。`);
+    ids.add(b.id);
+    return { ...b, series: b.era, number: b.code ?? '', numberLabel: b.code ?? '商品コード不明', officialOrder: b.officialOrder ?? i };
+  }).sort(compareBoxNew);
+  const series = raw.eras.map((e) => ({ code: e.code, name: e.name, cards: boxes.filter((b) => b.era === e.code) })).filter((s) => s.cards.length);
+  return { ...raw, boxes, series, byId: new Map(boxes.map((b) => [b.id, b])) };
+}
+
+/** 発売日の新しい順（同じ発売日は公式の掲載順、発売日不明は最後） */
+export function compareBoxNew(a, b) {
+  if (!a.releaseDate || !b.releaseDate) return (!a.releaseDate) - (!b.releaseDate) || a.officialOrder - b.officialOrder;
+  return b.releaseDate.localeCompare(a.releaseDate) || a.officialOrder - b.officialOrder;
+}
+
+/** 保存データ・バックアップの BOX 管理データを確かめる（不正な値は捨てる） */
+export function cleanBoxes(raw) {
+  const out = emptyBoxes();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  if (raw.counts && typeof raw.counts === 'object' && !Array.isArray(raw.counts)) {
+    for (const [id, n] of Object.entries(raw.counts)) if (BOX_ID_RE.test(id) && Number.isInteger(n) && n > 0 && n <= MAX_COUNT) out.counts[id] = n;
+  }
+  out.prices = Object.fromEntries(Object.entries(cleanPrices(raw.prices)).filter(([id]) => BOX_ID_RE.test(id)));
+  const s = cleanSession(raw.session);
+  if (s) out.session = { ...s, base: Object.fromEntries(Object.entries(s.base).filter(([id]) => BOX_ID_RE.test(id))) };
+  out.history = cleanHistory(raw.history).map((h) => ({ ...h, items: h.items.filter((x) => BOX_ID_RE.test(x.id)) })).filter((h) => h.items.length);
+  return out;
+}
+
+const hasBoxData = (b) => !!b && (Object.keys(b.counts ?? {}).length || Object.keys(b.prices ?? {}).length || (b.history ?? []).length || !!b.session);
+
+/** BOX の絞り込み：own（all｜owned｜missing）・era（世代）・q（商品名・商品コード） */
+export function filterBoxes(list, boxes, f = {}) {
+  const q = normalize(f.q ?? '');
+  return list.filter((b) => {
+    const n = countOf(boxes, b.id);
+    if (f.own === 'owned' && n < 1) return false;
+    if (f.own === 'missing' && n > 0) return false;
+    if (f.era && b.era !== f.era) return false;
+    if (q && !normalize(`${b.name} ${b.code ?? ''}`).includes(q)) return false;
+    return true;
+  });
+}
+
+/**
+ * BOX の並べ替え（list は発売日の新しい順）。
+ * new：発売日が新しい順／old：古い順（不明は最後）／high・low：買取相場順（未取得は最後）／count：所持箱数が多い順／value：評価額が高い順（価格未取得は最後）
+ */
+export function sortBoxes(list, boxes, feed, mode = 'new') {
+  const at = list.map((b, i) => ({ b, i }));
+  if (mode === 'old') return at.sort((x, y) => (!x.b.releaseDate) - (!y.b.releaseDate) || (x.b.releaseDate ?? '').localeCompare(y.b.releaseDate ?? '') || x.b.officialOrder - y.b.officialOrder).map((x) => x.b);
+  if (mode === 'high' || mode === 'low') return sortCards(list, boxes, feed, mode);
+  if (mode === 'count') return at.sort((x, y) => countOf(boxes, y.b.id) - countOf(boxes, x.b.id) || x.i - y.i).map((x) => x.b);
+  if (mode === 'value') {
+    const v = (b) => { const p = priceInfo(boxes, feed, b.id); return p ? countOf(boxes, b.id) * p.p : null; };
+    return at.map((x) => ({ ...x, v: v(x.b) })).sort((x, y) => (x.v === null) - (y.v === null) || (y.v ?? 0) - (x.v ?? 0) || x.i - y.i).map((x) => x.b);
+  }
+  return list;
+}
+
+/**
+ * BOX の集計：所持BOX種類数（1箱以上）・総所持BOX数・参考資産額（所持箱数×買取相場。価格未取得の所持BOXは0円にせず別に数える）
+ */
+export function boxStats(boxes, feed, list) {
+  const st = statsOf(boxes, list);
+  const v = valueStats(boxes, feed, list);
+  return { owned: st.owned, copies: st.copies, total: list.length, value: v.total, pricedTypes: v.ownedPriced, pricedCopies: list.reduce((n, b) => n + (priceInfo(boxes, feed, b.id) ? countOf(boxes, b.id) : 0), 0), unpricedTypes: v.unpricedTypes, unpricedCopies: v.unpricedCopies, partial: v.partial, priced: v.priced };
+}
+
+/** カードと BOX の総参考資産額（それぞれ価格を取得できたものだけ。未取得があれば partial） */
+export function totalAssets(card, box) {
+  return { card: card.total, box: box.value, total: card.total + box.value, cardPartial: card.partial, boxPartial: box.partial, partial: card.partial || box.partial, any: card.ownedPriced > 0 || box.pricedTypes > 0 };
+}
+
 // ---------- 買取相場（Ver.1.7.0） ----------
 //
 // 価格の記録：{ p: 円（0以上の整数。0円は「買取0円」で、未取得とは別）, at: 確認・取得日時（ISO）, src: 取得元 }
@@ -659,6 +751,8 @@ export function exportBackup(state, catalog) {
       ...((state.collectionAdds ?? []).length ? { collectionAdds: state.collectionAdds } : {}),
       // ほしいカード（Ver.1.9.2）：カード管理ID → 登録日時
       ...(Object.keys(state.wants ?? {}).length ? { wants: state.wants } : {}),
+      // BOXコレクション（Ver.2.0.0）：所持箱数・手動の買取価格・今回の登録・BOX登録履歴
+      ...(hasBoxData(state.boxes) ? { boxes: state.boxes } : {}),
     },
     null,
     1,
@@ -749,7 +843,13 @@ export function parseBackup(text, catalog) {
     wants = cleanWants(raw.wants, catalog);
     wantsSkipped = (Array.isArray(raw.wants) ? raw.wants.length : Object.keys(raw.wants).length) - Object.keys(wants).length;
   }
-  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [], collectionAdds: collectionAdds ?? [], wants: wants ?? {} };
+  // BOXコレクション（Ver.2.0.0 から。なければ null＝この端末の BOX データを残す）
+  let boxes = null;
+  if (raw.boxes !== undefined) {
+    if (!raw.boxes || typeof raw.boxes !== 'object' || Array.isArray(raw.boxes)) throw new Error('バックアップの中身が壊れています（BOXコレクション）。');
+    boxes = cleanBoxes(raw.boxes);
+  }
+  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [], collectionAdds: collectionAdds ?? [], wants: wants ?? {}, boxes: boxes ?? emptyBoxes() };
   const ids = Object.keys(counts);
   const known = ids.filter((id) => catalog.byId.has(id));
   return {
@@ -768,6 +868,7 @@ export function parseBackup(text, catalog) {
     collectionAdds,
     wants,
     wantsSkipped,
+    boxes,
   };
 }
 
@@ -781,7 +882,7 @@ export function upgradeState(raw) {
     if (!raw.counts || typeof raw.counts !== 'object' || Array.isArray(raw.counts)) return null;
     const counts = {};
     for (const [k, v] of Object.entries(raw.counts)) if (CARD_ID_RE.test(k) && Number.isInteger(v) && v > 0 && v <= MAX_COUNT) counts[k] = v;
-    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history), collectionAdds: cleanCollectionAdds(raw.collectionAdds), wants: cleanWants(raw.wants) };
+    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history), collectionAdds: cleanCollectionAdds(raw.collectionAdds), wants: cleanWants(raw.wants), boxes: cleanBoxes(raw.boxes) };
   }
   if (raw.version > FORMAT_VERSION) return null; // 新しい版のデータは読まない（壊さない）
   if (!raw.owned || typeof raw.owned !== 'object' || Array.isArray(raw.owned)) return null;
@@ -805,7 +906,7 @@ export function pickState(cands) {
   if (!v2) return top;
   const counts = {};
   for (const id of Object.keys(top.counts)) counts[id] = Math.max(1, countOf(v2, id));
-  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [], collectionAdds: v2.collectionAdds ?? [], wants: v2.wants ?? {} };
+  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [], collectionAdds: v2.collectionAdds ?? [], wants: v2.wants ?? {}, boxes: v2.boxes ?? emptyBoxes() };
 }
 
 /** 端末に保存する形。古い版（Ver.1.5.1まで）の画面でも所持・未所持が読めるよう owned も書く */

@@ -7,9 +7,10 @@ import {
   withSession, sessionDelta, sessionStats, sessionItems, endSession, historySeries, statsOf,
   collectionCatalog, canAddToCollection, addSeriesToCollection, compareSeriesCode, normalize,
   isWanted, setWant, applyCounts, wantCards, wantStats, sortWants,
+  prepareBoxes, emptyBoxes, filterBoxes, sortBoxes, boxStats, totalAssets, BOX_ID_RE,
 } from './core.js';
 
-export const APP_VERSION = '1.9.3';
+export const APP_VERSION = '2.0.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -91,6 +92,7 @@ function stripImages() {
     s.package = null;
     for (const c of s.cards) c.image = null;
   }
+  for (const b of boxCatalog?.boxes ?? []) b.image = null;
 }
 
 /** この端末に取り込み済みの画像の場所（画像パックを取り込んだ画像キャッシュの中身） */
@@ -111,6 +113,7 @@ async function stripMissingImages() {
     if (s.package && !have.has(s.package)) s.package = null;
     for (const c of s.cards) if (c.image && !have.has(c.image)) { c.image = null; missing++; }
   }
+  for (const b of boxCatalog?.boxes ?? []) if (b.image && !have.has(b.image)) b.image = null; // BOX写真（未取り込みは「画像未取得」）
   return missing;
 }
 
@@ -121,9 +124,12 @@ function knownImagePaths() {
     if (s.package) set.set(s.package, true);
     for (const p of s.cards) set.set(p, true);
   }
+  for (const p of boxRawImages.values()) set.set(p, true);
   return set;
 }
 let rawImagePaths = { series: [] };
+/** BOX写真の置き場所（商品ID → images/boxes/〜）。取り込み済みかどうかに関係なく、データにあるもの */
+let boxRawImages = new Map();
 
 /**
  * 画像パック（.pccpack）を読む。形式：'PCCPACK1'（8バイト）＋見出しの長さ（4バイト）＋見出しJSON＋画像データ。
@@ -327,6 +333,8 @@ async function boot() {
     catalog = collectionCatalog(fullCatalog);
     imageMode = fullCatalog.imageMode ?? 'local';
     rawImagePaths = { series: fullCatalog.series.map((s) => ({ package: s.package, cards: s.cards.map((c) => c.image).filter(Boolean) })) };
+    await loadBoxes(); // BOXの商品データ（読めなくてもカードの機能はそのまま）
+    boxRawImages = new Map((boxCatalog?.boxes ?? []).filter((b) => b.image).map((b) => [b.id, b.image]));
     if (imageMode === 'import') {
       // 公開版：画像は配信しない。この端末に画像パックを取り込んだときだけ、端末内の画像を表示する
       packInfo = await readPackInfo();
@@ -554,8 +562,24 @@ function feedStateHtml() {
   return `${last}${st}`;
 }
 
+/** 保存・設定を開く前の画面（閉じたときに戻る場所とスクロール位置） */
+let curHash = '#/';
+let settingsReturn = null;
+const isSettingsPage = (h) => h === '/settings' || /^\/history(\/|$)/.test(h);
+
 function route() {
   const h = location.hash.replace(/^#/, '') || '/';
+  const prevHash = curHash, prevY = window.scrollY;
+  curHash = `#${h}`;
+  if (isSettingsPage(h) && !isSettingsPage(prevHash.replace(/^#/, '') || '/')) settingsReturn = { hash: prevHash, y: prevY };
+  const restoreY = !isSettingsPage(h) && isSettingsPage(prevHash.replace(/^#/, '') || '/') && settingsReturn && settingsReturn.hash === curHash ? settingsReturn.y : null;
+  boxDraw = null;
+  document.getElementById('gear')?.removeAttribute('aria-current');
+  routeTo(h);
+  if (restoreY !== null) { window.scrollTo(0, restoreY); requestAnimationFrame(() => window.scrollTo(0, restoreY)); }
+}
+
+function routeTo(h) {
   // #/s/シリーズコード（all＝全シリーズ）。?r=レアリティ で、そのレアリティに絞り込んで開く
   const m = h.match(/^\/s\/([^/?]+)(?:\?r=([^&]*))?$/);
   if ($viewer.open) $viewer.close();
@@ -566,6 +590,7 @@ function route() {
   $back.setAttribute('href', '#/');
   document.querySelectorAll('.tabbar a').forEach((a) => a.removeAttribute('aria-current'));
   const hm = h.match(/^\/history(?:\/([\w-]+))?$/);
+  const bm = h.match(/^\/boxes(?:\/history(?:\/([\w-]+))?)?$/);
   const zm = h.match(/^\/zukan(?:\/([^/?]+))?$/);
   const code = m ? decodeURIComponent(m[1]) : null;
   if (m && (code === ALL || catalog.series.some((s) => s.code === code))) {
@@ -580,15 +605,18 @@ function route() {
     renderWants();
     requestAnimationFrame(() => window.scrollTo(0, wantsScrollY));
     document.querySelector(`.tabbar a[data-tab="${wantsFrom === 'zukan' ? 'zukan' : 'home'}"]`).setAttribute('aria-current', 'page');
+  } else if (bm) {
+    if (h === '/boxes') renderBoxes(); else if (bm[1]) renderBoxHistoryDetail(bm[1]); else renderBoxHistory();
+    document.querySelector('.tabbar a[data-tab="boxes"]').setAttribute('aria-current', 'page');
   } else if (h === '/session') {
     renderSessionPage();
     document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
   } else if (hm) {
     if (hm[1]) renderHistoryDetail(hm[1]); else renderHistory();
-    document.querySelector('.tabbar a[data-tab="settings"]').setAttribute('aria-current', 'page');
+    document.getElementById('gear')?.setAttribute('aria-current', 'page');
   } else if (h === '/settings') {
     renderSettings();
-    document.querySelector('.tabbar a[data-tab="settings"]').setAttribute('aria-current', 'page');
+    document.getElementById('gear')?.setAttribute('aria-current', 'page');
   } else {
     renderHome();
     document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
@@ -633,6 +661,7 @@ function renderHome() {
       </div>
     </section>
     ${assetHtml()}
+    ${totalAssetsHtml()}
     <div class="series-list">
       ${catalog.series.map((s) => {
         const st = seriesStats(state, s);
@@ -768,6 +797,7 @@ document.addEventListener('error', (e) => {
     if (s) img.outerHTML = pkgFaceHtml(s);
     return;
   }
+  if (img.dataset.bfallback === '1') { img.outerHTML = '<span class="bnoimg"><b>画像未取得</b></span>'; return; }
   if (img.dataset.fallback !== '1') return;
   const id = img.closest('[data-id]')?.dataset.id ?? $viewer.dataset.id;
   const c = id && catalog?.byId.get(id);
@@ -1154,14 +1184,15 @@ function applyCount(id, n) {
 }
 
 /** 枚数を数字で入力する画面。0〜9999 の整数だけ受け付ける（決定するまで保存データは変えない） */
-function countDialog(c) {
+function countDialog(c, opt = null) {
+  const unit = opt?.unit ?? '枚';
   return new Promise((resolve) => {
     const dlg = document.createElement('dialog');
-    dlg.innerHTML = `<form method="dialog" class="dlg" novalidate><h2>所持枚数を入力</h2>
-      <p class="note">${esc(numLabel(c))} ${esc(c.name)}（${esc(c.rarity)}）</p>
-      <label class="countin"><input type="text" id="countinput" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="5" value="${countOf(state, c.id)}" aria-label="所持枚数"> 枚</label>
+    dlg.innerHTML = `<form method="dialog" class="dlg" novalidate><h2>${opt ? '所持箱数を入力' : '所持枚数を入力'}</h2>
+      <p class="note">${opt ? esc(c.name) : `${esc(numLabel(c))} ${esc(c.name)}（${esc(c.rarity)}）`}</p>
+      <label class="countin"><input type="text" id="countinput" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="5" value="${opt ? opt.current : countOf(state, c.id)}" aria-label="${opt ? '所持箱数' : '所持枚数'}"> ${unit}</label>
       <p class="warn hidden" id="counterr" role="alert"></p>
-      <p class="note">0〜${MAX_COUNT} の整数（0枚で未所持）</p>
+      <p class="note">0〜${MAX_COUNT} の整数（0${unit}で未所持）</p>
       <div class="btns"><button class="btn" value="cancel">キャンセル</button><button class="btn primary" value="ok">決定</button></div></form>`;
     const $in = dlg.querySelector('#countinput');
     const $err = dlg.querySelector('#counterr');
@@ -1324,6 +1355,7 @@ function viewerAspect(c, full) {
 
 let viewerFull = false;
 function drawViewer(id, full = false) {
+  if (viewerMode === 'box') { drawBoxViewer(id, full); return; }
   viewerFull = full;
   const c = fullCatalog.byId.get(id);
   const series = fullCatalog.series.find((s) => s.code === c.series);
@@ -1355,6 +1387,8 @@ function drawViewer(id, full = false) {
 $viewer.addEventListener('click', (e) => {
   if (e.target === $viewer || e.target.classList?.contains('vbody')) { $viewer.close(); return; } // 背景（カードの外側）のタップで閉じる
   const id = $viewer.dataset.id;
+  const bq = e.target.closest('button[data-bact]');
+  if (bq) { boxCountAction(id, bq.dataset.bact); return; }
   const q = e.target.closest('button[data-act]');
   if (q) { countAction(id, q.dataset.act); return; }
   const b = e.target.closest('[data-v]');
@@ -1427,7 +1461,8 @@ function chartHtml(hist, period) {
 
 /** 自分で確認した買取価格を記録する（推測では入力しない：お店で確認した1枚あたりの買取価格） */
 function recordPrice(id) {
-  const c = catalog.byId.get(id);
+  const isBox = BOX_ID_RE.test(id);
+  const c = isBox ? boxCatalog.byId.get(id) : catalog.byId.get(id);
   let lastSrc = '';
   try { lastSrc = localStorage.getItem('pcc-last-price-src') ?? ''; } catch {}
   const now = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -1435,8 +1470,8 @@ function recordPrice(id) {
   return new Promise((resolve) => {
     const dlg = document.createElement('dialog');
     dlg.innerHTML = `<form method="dialog" class="dlg" novalidate><h2>買取価格を記録</h2>
-      <p class="note">${esc(numLabel(c))} ${esc(c.name)}（${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}）</p>
-      <label class="fld">1枚あたりの買取価格（円）<input type="text" id="pp" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="例 1800"></label>
+      <p class="note">${isBox ? `${esc(c.name)}（シュリンク付き未開封BOX）` : `${esc(numLabel(c))} ${esc(c.name)}（${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}）`}</p>
+      <label class="fld">${isBox ? '1箱あたりの買取価格（円）' : '1枚あたりの買取価格（円）'}<input type="text" id="pp" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="例 1800"></label>
       <label class="fld">取得元（お店・サイトの名前）<input type="text" id="ps" maxlength="40" autocomplete="off" list="pslist" value="${esc(lastSrc)}" placeholder="例 カードラッシュ"></label>
       <datalist id="pslist">${srcs.map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
       <label class="fld">確認した日時<input type="datetime-local" id="pt" value="${now}"></label>
@@ -1456,7 +1491,8 @@ function recordPrice(id) {
       if (Number.isNaN(at)) return fail('確認した日時を入力してください。', $t);
       if (at > Date.now() + 5 * 60000) return fail('未来の日時は記録できません。', $t);
       try {
-        state = addPrice(state, id, { p, at: new Date(at).toISOString(), src });
+        if (isBox) setBoxes(addPrice(B(), id, { p, at: new Date(at).toISOString(), src }));
+        else state = addPrice(state, id, { p, at: new Date(at).toISOString(), src });
       } catch (err) {
         return fail(err.message, $p);
       }
@@ -1476,12 +1512,14 @@ function recordPrice(id) {
 async function deletePrice(id, at, src) {
   const ok = await confirmDialog({ title: 'この記録を削除しますか？', body: `<p>${esc(dt(at))}・${esc(src)} の買取価格の記録を削除します。</p>`, ok: '削除する', danger: true });
   if (!ok) return;
-  state = removePrice(state, id, at, src);
+  if (BOX_ID_RE.test(id)) setBoxes(removePrice(B(), id, at, src));
+  else state = removePrice(state, id, at, src);
   persist();
   afterPriceChange(id);
 }
 
 function afterPriceChange(id) {
+  if (BOX_ID_RE.test(id)) { updateBoxCell(id); updateBoxHead(); if ($viewer.open) drawViewer(id, viewerFull); return; }
   updateCell(id);
   updateListHead();
   if ($viewer.open) drawViewer(id, viewerFull);
@@ -1511,7 +1549,10 @@ function confirmDialog({ title, body, ok = 'OK', danger = false, cancel = true }
 
 function renderSettings() {
   $title.textContent = '保存・設定';
-  $back.classList.add('hidden');
+  // 閉じる（‹）で、開く前の画面（検索・絞り込み・スクロール位置もそのまま）に戻る
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', settingsReturn?.hash ?? '#/');
+  $back.setAttribute('aria-label', '保存・設定を閉じて元の画面に戻る');
   const t = totals(catalog, state);
   const imgCount = catalog.series.reduce((n, s) => n + s.cards.filter((c) => c.image).length, 0);
   const hasImages = imgCount > 0 && imageMode === 'local';
@@ -1576,6 +1617,7 @@ function renderSettings() {
       <p class="note">図鑑の画像パック（例：ポケモンカード図鑑_M1L_メガブレイブ.pccpack）も、上の「画像をまとめて取り込む」から取り込めます。必要なシリーズだけ取り込めます。</p>
       ${zukanImageTableHtml()}
     </section>
+    ${boxSettingsHtml()}
     <section class="panel">
       <h2>カード登録履歴</h2>
       <p class="note">「今回の登録を終了する」で保存した登録の記録：<b data-test="histcount">${(state.history ?? []).length}</b> 件${sessionStats(state).changedTypes ? '（ほかに登録途中の内容があります）' : ''}</p>
@@ -1639,6 +1681,8 @@ function renderSettings() {
   $main.querySelector('#packfile')?.addEventListener('change', importPack);
   $main.querySelectorAll('[data-zdel]').forEach((b) => b.addEventListener('click', () => deleteZukanImages(b.dataset.zdel)));
   fillZukanSizes();
+  fillBoxSize();
+  $main.querySelector('#bimgdel')?.addEventListener('click', deleteBoxImages);
   $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
   $main.querySelector('#pricefetch').addEventListener('click', () => refreshFeed(true));
   $main.querySelector('#pricefile').addEventListener('change', importPriceFile);
@@ -1776,6 +1820,7 @@ async function doImport(e) {
       <p>所持済み：<b>${parsed.knownCount}</b> 種類・計 <b>${parsed.copies}</b> 枚（重複 ${parsed.dupes} 枚）${parsed.unknownCount ? `<br>ほかに現在の一覧にないカード ${parsed.unknownCount} 件（集計対象外として保持）` : ''}</p>
       <p>買取価格の記録：${parsed.prices ? `<b data-test="bkprices">${parsed.priceCount}</b> 件（この端末の記録と置き換えます）` : 'なし（この端末の記録はそのまま残します）'}</p>
       <p>カード登録履歴：${parsed.history ? `<b data-test="bkhistory">${parsed.history.length}</b> 件（この端末の履歴と置き換えます）` : 'なし（この端末の履歴はそのまま残します）'}${parsed.session ? '・登録途中の状態あり' : ''}</p>
+      <p>BOXコレクション：${parsed.boxes ? `<b data-test="bkboxes">${Object.keys(parsed.boxes.counts).length}</b> 種類・計 ${Object.values(parsed.boxes.counts).reduce((a, n) => a + n, 0)} 箱・BOX登録履歴 ${parsed.boxes.history.length} 件（この端末のBOXデータと置き換えます）` : 'なし（この端末のBOXデータはそのまま残します）'}</p>
       <p>ほしいカード：${parsed.wants ? `<b data-test="bkwants">${Object.keys(parsed.wants).length}</b> 種類（この端末の登録と置き換えます）${parsed.wantsSkipped ? `<br><small>図鑑にないカード・正しくない記録 ${parsed.wantsSkipped} 件は読み込みません</small>` : ''}` : 'なし（この端末の登録はそのまま残します）'}</p>
       <p class="warn">現在の所持データ（${cur.owned} 種類・計 ${cur.copies} 枚）は、このバックアップの内容に置き換わります。</p>`,
     ok: '復元する',
@@ -1784,7 +1829,7 @@ async function doImport(e) {
   if (!ok) return;
   await store.keepHistory(state, 'restore');
   // 登録履歴は、バックアップにあれば置き換え、なければこの端末の履歴を残す。登録途中の状態はバックアップのもの（なければ新しく始める）
-  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, collectionAdds: parsed.collectionAdds ?? state.collectionAdds ?? [], wants: parsed.wants ?? state.wants ?? {}, updatedAt: state.updatedAt };
+  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, collectionAdds: parsed.collectionAdds ?? state.collectionAdds ?? [], wants: parsed.wants ?? state.wants ?? {}, boxes: parsed.boxes ?? state.boxes ?? emptyBoxes(), updatedAt: state.updatedAt };
   // ほしいカード：旧形式（記録なし）ならこの端末の星を残す。所持済みのカードの星もそのまま（所持枚数とは独立）
   refreshCatalog();
   await persist();
@@ -2144,6 +2189,354 @@ function renderWants() {
   });
 }
 
+// ---------- BOXコレクション（Ver.2.0.0）：シュリンク付き未開封BOXの所持箱数・参考資産額 ----------
+
+/** BOXの商品データ（data/boxes.json）。読めなければ null（カードの機能はそのまま使える） */
+let boxCatalog = null;
+let boxError = '';
+/** BOX一覧の条件（画面を離れても保持） */
+const bf = { own: 'all', era: '', q: '', sort: 'new' };
+const BSORTS = [['new', '発売日が新しい順'], ['old', '発売日が古い順'], ['high', '買取相場が高い順'], ['low', '買取相場が安い順'], ['count', '所持箱数が多い順'], ['value', '評価額が高い順']];
+let boxDraw = null;
+/** 端末の BOX 管理データ（所持箱数・手動の買取価格・今回の登録・BOX登録履歴） */
+const B = () => state.boxes ?? emptyBoxes();
+function setBoxes(sub) {
+  state = { ...state, boxes: { counts: sub.counts ?? {}, prices: sub.prices ?? {}, session: sub.session ?? null, history: sub.history ?? [] } };
+}
+const eraName = (code) => boxCatalog?.series.find((s) => s.code === code)?.name ?? code;
+/** BOX の価格は端末で記録した買取価格だけ（自動取得の取得元がないため。Ver.2.0.0） */
+const boxPrice = (id) => priceInfo(B(), null, id);
+
+async function loadBoxes() {
+  try {
+    const r = await fetch('data/boxes.json', { cache: 'no-cache' });
+    if (!r.ok) throw new Error(`BOXデータを読み込めませんでした（${r.status}）`);
+    boxCatalog = prepareBoxes(await r.json());
+  } catch (e) {
+    boxError = e.message || 'BOXデータを読み込めませんでした';
+  }
+}
+
+/** BOX外箱の写真（横4：縦3の枠に、縦横比を保って全体を収める）。写真がなければ「画像未取得」 */
+function boxImgHtml(b, big = false) {
+  return b.image
+    ? `<img src="${esc(b.image)}" alt="${esc(b.name)} BOX" decoding="async" data-bfallback="1"${big ? '' : ' loading="lazy"'}>`
+    : `<span class="bnoimg" data-test="bnoimg"><b>画像未取得</b><small>${esc(b.name)}</small></span>`;
+}
+
+function boxQtyHtml(b, cls = 'qty') {
+  const n = countOf(B(), b.id);
+  return `<div class="${cls}${n ? ' on' : ''}" role="group" aria-label="${esc(b.name)} の所持箱数">
+    <button type="button" class="qbtn" data-bact="dec" aria-label="${esc(b.name)} を1箱減らす"${n === 0 ? ' disabled' : ''}>－</button>
+    <button type="button" class="qnum" data-bact="edit" aria-label="所持箱数 ${n}箱（タップで数字を入力）"><b>${n}</b>箱</button>
+    <button type="button" class="qbtn" data-bact="inc" aria-label="${esc(b.name)} を1箱増やす"${n >= MAX_COUNT ? ' disabled' : ''}>＋</button>
+  </div>`;
+}
+
+function boxPriceHtml(b) {
+  const pi = boxPrice(b.id);
+  return `<div class="pr${pi ? '' : ' nop'}" data-test="bprice"><span class="pl">買取相場（1箱）</span>
+    <b class="pv">${pi ? yen(pi.p) : '相場未取得'}</b>${pi ? changeHtml(pi) : ''}</div>`;
+}
+
+function boxEvalHtml(b) {
+  const pi = boxPrice(b.id);
+  return `<div class="ev" data-test="beval">評価額 <b>${pi ? yen(countOf(B(), b.id) * pi.p) : '－'}</b></div>`;
+}
+
+function boxDeltaHtml(b) {
+  const d = sessionDelta(B(), b.id);
+  return `<div class="sdelta${d > 0 ? ' plus' : d < 0 ? ' minus' : ''}" data-test="bdelta">${d ? `今回 ${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}箱` : ''}</div>`;
+}
+
+/** BOX一覧の1商品：写真 → 買取相場 → 価格変動 → 商品コード・シリーズ → 商品名 → 所持箱数 → 評価額 */
+function boxCellHtml(b) {
+  return `<div class="cell bcell" data-bid="${esc(b.id)}">
+    <button type="button" class="zoom" data-bact="zoom" aria-label="${esc(b.name)} の詳細を開く"><div class="bimg">${boxImgHtml(b)}</div></button>
+    ${boxPriceHtml(b)}
+    <div class="meta"><span>${esc(b.code ?? '商品コード不明')}・${esc(eraName(b.era))}</span></div>
+    <div class="bname" title="${esc(b.name)}">${esc(b.name)}</div>
+    ${boxQtyHtml(b)}
+    ${boxDeltaHtml(b)}
+    ${boxEvalHtml(b)}
+  </div>`;
+}
+
+function updateBoxCell(id) {
+  const el = $main.querySelector(`.bcell[data-bid="${CSS.escape(id)}"]`);
+  const b = boxCatalog?.byId.get(id);
+  if (!el || !b) return;
+  el.querySelector('.qty').outerHTML = boxQtyHtml(b);
+  el.querySelector('.sdelta').outerHTML = boxDeltaHtml(b);
+  el.querySelector('.pr').outerHTML = boxPriceHtml(b);
+  el.querySelector('.ev').outerHTML = boxEvalHtml(b);
+}
+
+/** 上部の3項目（数字だけ。ボタンにはしない） */
+function boxSummaryHtml() {
+  const st = boxStats(B(), null, boxCatalog.boxes);
+  return `<section class="panel bsum" data-test="bsum" aria-label="BOXの集計">
+    <div class="bstats">
+      <div><b data-test="b-types">${fmt(st.owned)}</b><span>所持BOX種類数</span></div>
+      <div><b data-test="b-copies">${fmt(st.copies)}</b><span>総所持BOX数</span></div>
+      <div><b data-test="b-value">${st.pricedTypes ? yen(st.value) : '－'}</b><span>BOX参考資産額</span></div>
+    </div>
+    <p class="note" data-test="b-valuenote">評価額を計算できたBOX <b>${st.pricedTypes}</b> 種類・${fmt(st.pricedCopies)} 箱／買取相場未取得の所持BOX <b>${st.unpricedTypes}</b> 種類・${fmt(st.unpricedCopies)} 箱${st.partial ? '（未取得のBOXは0円にせず、参考資産額に含めていません）' : ''}</p>
+  </section>`;
+}
+
+/** カード・BOXの総参考資産額（コンパクトな1枠） */
+function totalAssetsHtml() {
+  const card = valueStats(state, feed, allCards(catalog));
+  const box = boxCatalog ? boxStats(B(), null, boxCatalog.boxes) : { value: 0, pricedTypes: 0, partial: false };
+  const t = totalAssets(card, box);
+  const v = (ok, n) => (ok ? yen(n) : '－');
+  return `<section class="panel tassets" data-test="tassets" aria-label="カード・BOXの総参考資産額">
+    <div class="tarow"><span>カード参考資産額</span><b data-test="ta-card">${v(card.ownedPriced > 0, t.card)}</b></div>
+    <div class="tarow"><span>BOX参考資産額</span><b data-test="ta-box">${v(box.pricedTypes > 0, t.box)}</b></div>
+    <div class="tarow total"><span>カード・BOX総参考資産額</span><b data-test="ta-total">${v(t.any, t.total)}</b></div>
+    ${t.partial ? '<p class="note" data-test="ta-partial">買取相場を取得できたカード・BOXだけの合計です（価格未取得のものは含みません）。</p>' : ''}
+  </section>`;
+}
+
+function boxSessionBarHtml() {
+  const st = sessionStats(B());
+  if (!st.changedTypes) return '';
+  return `<section class="sbar" data-test="bsbar" aria-label="BOXの今回の登録">
+    <div class="sbt">BOXの今回の登録<small>${esc(dtShort(st.startedAt))} から</small></div>
+    <div class="sbn"><span>追加 <b data-k="types">${fmt(st.addedTypes)}</b> 種類</span><span class="plus">＋<b data-k="added">${fmt(st.added)}</b> 箱</span>${st.removed ? `<span class="minus">減少 <b data-k="removed">${fmt(st.removed)}</b> 箱</span>` : ''}</div>
+    <div class="sbbtns"><a class="btn" href="#/boxes/history">BOX登録履歴</a><button type="button" class="btn" data-bsb="end" data-test="bsb-end">今回の登録を終了する</button></div>
+  </section>`;
+}
+
+function updateBoxHead() {
+  const s = $main.querySelector('[data-test=bsum]');
+  if (s) s.outerHTML = boxSummaryHtml();
+  const t = $main.querySelector('[data-test=tassets]');
+  if (t) t.outerHTML = totalAssetsHtml();
+  const w = $main.querySelector('#bsbarwrap');
+  if (w) w.innerHTML = boxSessionBarHtml();
+}
+
+function renderBoxes() {
+  $title.textContent = 'BOXコレクション';
+  $back.classList.add('hidden');
+  if (!boxCatalog) {
+    boxDraw = null;
+    $main.innerHTML = `<section class="panel"><h2>BOXデータを読み込めません</h2><p class="warn">${esc(boxError)}</p><p class="note">カードのデータ・所持箱数は変更していません。</p></section>`;
+    return;
+  }
+  $main.innerHTML = `
+    ${boxSummaryHtml()}
+    ${totalAssetsHtml()}
+    <div id="bsbarwrap">${boxSessionBarHtml()}</div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="表示するBOX">
+        ${[['all', 'すべて'], ['owned', '所持済み'], ['missing', '未所持']].map(([v, l]) => `<button type="button" data-bown="${v}" aria-pressed="${bf.own === v}">${l}</button>`).join('')}
+      </div>
+      <div class="row2">
+        <select id="bera" aria-label="シリーズ・世代で絞り込み"><option value="">全シリーズ</option>${boxCatalog.series.map((s) => `<option value="${esc(s.code)}"${bf.era === s.code ? ' selected' : ''}>${esc(s.name)}（${s.cards.length}）</option>`).join('')}</select>
+        <select id="bsort" aria-label="並べ替え">${BSORTS.map(([v, l]) => `<option value="${v}"${bf.sort === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+      </div>
+      <input id="bq" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="商品名・商品コードで検索" aria-label="商品名・商品コードで検索" value="${esc(bf.q)}">
+    </div>
+    <p class="resultinfo" id="binfo"></p>
+    <div class="bgrid" id="bgrid"></div>
+    <p class="note histlink"><a href="#/boxes/history" data-test="bhistlink">BOX登録履歴 ›</a></p>
+    <p class="note">BOXコレクションは、シュリンク付き未開封BOXの所持箱数を管理します。商品情報は${esc(boxCatalog.source)}（${esc(boxCatalog.dataVersion)} 確認）。定価・商品コード・写真は、公式に確認できたものだけ表示しています。</p>`;
+  const $grid = $main.querySelector('#bgrid');
+  const draw = () => {
+    const list = sortBoxes(filterBoxes(boxCatalog.boxes, B(), bf), B(), null, bf.sort);
+    viewerList = list.map((b) => b.id);
+    $main.querySelector('#binfo').textContent = `${list.length} 商品を表示中（全 ${boxCatalog.boxes.length} 商品）`;
+    $grid.innerHTML = list.length ? list.map(boxCellHtml).join('') : '<p class="empty">該当するBOXはありません</p>';
+  };
+  draw();
+  boxDraw = draw;
+  $main.querySelectorAll('[data-bown]').forEach((b) => b.addEventListener('click', () => {
+    bf.own = b.dataset.bown;
+    $main.querySelectorAll('[data-bown]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    draw();
+  }));
+  $main.querySelector('#bera').addEventListener('change', (e) => { bf.era = e.target.value; draw(); });
+  $main.querySelector('#bsort').addEventListener('change', (e) => { bf.sort = e.target.value; draw(); });
+  $main.querySelector('#bq').addEventListener('input', (e) => { bf.q = e.target.value; draw(); });
+  $grid.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-bact]');
+    if (!btn) return;
+    const id = btn.closest('.bcell').dataset.bid;
+    if (btn.dataset.bact === 'zoom') openViewer(id, 'box');
+    else boxCountAction(id, btn.dataset.bact);
+  });
+}
+// BOXの今回の登録バーは作り直されるので、終了ボタンは $main で受ける
+$main.addEventListener('click', (e) => { if (e.target.closest('[data-bsb=end]')) { e.preventDefault(); endBoxFlow(); } });
+
+/** BOXの所持箱数：－・＋・数字の入力（0〜9999 の整数だけ） */
+async function boxCountAction(id, act) {
+  const n = countOf(B(), id);
+  if (act === 'inc') applyBoxCount(id, Math.min(MAX_COUNT, n + 1));
+  else if (act === 'dec') applyBoxCount(id, Math.max(0, n - 1));
+  else if (act === 'edit') {
+    const b = boxCatalog.byId.get(id);
+    const v = await countDialog(b, { unit: '箱', current: n });
+    if (v !== null) applyBoxCount(id, v);
+  }
+}
+
+function applyBoxCount(id, n) {
+  if (n === countOf(B(), id)) return;
+  try {
+    const cur = B();
+    setBoxes(withSession(cur, setCount(cur, id, n))); // BOXの今回の登録（カードの登録とは別）
+  } catch (err) {
+    toast(err.message, true);
+    return;
+  }
+  updateBoxCell(id);
+  updateBoxHead();
+  if ($viewer.open && $viewer.dataset.id === id) drawViewer(id, viewerFull);
+  persist();
+}
+
+/** BOXの今回の登録を終了：BOX登録履歴に保存（所持箱数は変えない） */
+async function endBoxFlow() {
+  const st = sessionStats(B());
+  const items = sessionItems(B(), boxCatalog);
+  const ok = await confirmDialog({
+    title: 'BOXの今回の登録を終了しますか？',
+    body: items.length
+      ? `<p data-test="bend-sum">追加 <b>${fmt(st.addedTypes)}</b> 種類・<b class="plus">＋${fmt(st.added)}</b> 箱${st.removed ? `・減少 <b class="minus">${fmt(st.removed)}</b> 箱` : ''}</p><p class="note">この内容を「BOX登録履歴」に保存します（カードの登録履歴とは別）。所持箱数は変わりません。</p>`
+      : '<p>今回の登録で変わったBOXはありません。履歴は作らずに終了します。</p>',
+    ok: '終了する',
+  });
+  if (!ok) return;
+  const r = endSession(B(), boxCatalog);
+  setBoxes(r.state);
+  await persist();
+  toast(r.entry ? 'BOXの今回の登録を終了し、BOX登録履歴に保存しました' : 'BOXの今回の登録を終了しました');
+  route();
+}
+
+/** BOX登録履歴（アプリ内で所持箱数を変えた記録。購入日の記録ではない） */
+function renderBoxHistory() {
+  $title.textContent = 'BOX登録履歴';
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', '#/boxes');
+  const hist = B().history ?? [];
+  const live = sessionItems(B(), boxCatalog ?? { series: [], byId: new Map() });
+  $main.innerHTML = `<section class="panel"><p class="note">BOXの「今回の登録を終了する」で保存した記録です（新しい順）。アプリ内で所持箱数を変えた記録で、購入日の記録ではありません。カードの登録履歴とは別に管理しています。</p></section>
+    ${live.length ? `<section class="panel" data-test="blive"><h2>登録途中（まだ終了していない登録）</h2>${boxItemsTable(live)}<div class="btns"><button type="button" class="btn" data-bsb="end">今回の登録を終了する</button></div></section>` : ''}
+    ${hist.length ? `<div class="hlist" data-test="bhlist">${hist.map((h) => `<a class="hitem" href="#/boxes/history/${esc(h.id)}" data-test="bhitem">
+        <div class="hdate">${esc(dtFull(h.startedAt))} 〜 ${esc(dtShort(h.endedAt))}</div>
+        <div class="hsum">追加 <b>${h.addedTypes}</b> 種類・<span class="plus">＋${h.added} 箱</span>${h.removed ? ` <span class="minus">減少 ${h.removed} 箱</span>` : ''}</div>
+        <div class="hser">${h.items.slice(0, 3).map((x) => esc(x.name)).join('・')}${h.items.length > 3 ? ` ほか${h.items.length - 3}商品` : ''}</div></a>`).join('')}</div>`
+      : '<section class="panel"><p data-test="bhempty">まだBOX登録履歴はありません。所持箱数を変えたあと「今回の登録を終了する」を押すと、ここに記録されます。</p></section>'}`;
+}
+
+function boxItemsTable(items) {
+  return `<table class="htable btable"><thead><tr><th>商品名</th><th>前</th><th>後</th><th>増減</th></tr></thead><tbody>
+    ${items.map((x) => `<tr data-id="${esc(x.id)}"><td>${esc(x.name || x.id)}</td><td>${x.before}</td><td>${x.after}</td><td class="${x.diff > 0 ? 'plus' : 'minus'}">${x.diff > 0 ? '＋' : '－'}${Math.abs(x.diff)}</td></tr>`).join('')}
+  </tbody></table>`;
+}
+
+function renderBoxHistoryDetail(id) {
+  const h = (B().history ?? []).find((x) => x.id === id);
+  $title.textContent = 'BOX登録の内容';
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', '#/boxes/history');
+  if (!h) { $main.innerHTML = '<section class="panel"><p>この登録履歴は見つかりません。</p><p><a href="#/boxes/history">BOX登録履歴へ ›</a></p></section>'; return; }
+  $main.innerHTML = `<section class="panel" data-test="bhdetail">
+      <dl class="hmeta"><dt>登録日時</dt><dd>${esc(dtFull(h.startedAt))} 〜 ${esc(dtFull(h.endedAt))}</dd>
+      <dt>追加</dt><dd><b>${h.addedTypes}</b> 種類・<span class="plus">＋${h.added} 箱</span></dd>${h.removed ? `<dt>減少</dt><dd class="minus">${h.removed} 箱</dd>` : ''}</dl>
+      ${boxItemsTable(h.items)}
+    </section>`;
+}
+
+/** BOXの詳細（拡大）画面：カードの拡大画面と同じ仕組み（左右・下スワイプ、前／次、閉じる、セーフエリア） */
+function drawBoxViewer(id, full = false) {
+  viewerFull = full;
+  const b = boxCatalog.byId.get(id);
+  const pi = boxPrice(id);
+  const n = countOf(B(), id);
+  const d = sessionDelta(B(), id);
+  const ar = b.image && b.imageSize ? b.imageSize.w / b.imageSize.h : 4 / 3;
+  const hist = priceHistory(B(), null, id);
+  const mine = B().prices?.[id] ?? [];
+  $viewer.innerHTML = `<div class="vbody vbox">
+    <div class="vimgwrap bvimg" style="--ar:${ar.toFixed(5)};--vreserve:${232 + (d ? 46 : 0)}px">${boxImgHtml(b, true)}</div>
+    <div class="vinfo">
+      <div class="t"><b data-test="bv-name">${esc(b.name)}</b><span>${esc(eraName(b.era))}・${esc(b.code ?? '商品コード不明')}</span></div>
+      ${boxQtyHtml(b, 'qty vqty')}
+    </div>
+    ${d ? `<div class="vsession" data-test="bvsession"><span>登録前 <b>${fmt(n - d)}</b>箱</span><span class="${d > 0 ? 'plus' : 'minus'}">今回 <b>${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}</b>箱</span><span>現在 <b>${fmt(n)}</b>箱</span></div>` : ''}
+    <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
+    <section class="vprice bvinfo" data-test="bvinfo">
+      <dl class="hmeta">
+        <dt>発売日</dt><dd data-test="bv-date">${b.releaseDate ? esc(dateJa(b.releaseDate)) : '不明'}</dd>
+        <dt>商品分類</dt><dd>${esc(b.kind)}</dd>
+        <dt>発売時の定価</dt><dd data-test="bv-price">${b.boxPrice ? `${yen(b.boxPrice)}（税込・1BOX）<br><small>${esc(b.boxPriceNote ?? '')}</small>` : `不明${b.packPrice ? `<br><small>参考：パック ${esc(b.packPrice)}</small>` : ''}`}</dd>
+        <dt>商品情報</dt><dd><a href="${esc(b.sourceUrl)}" target="_blank" rel="noopener noreferrer">公式サイト</a></dd>
+      </dl>
+    </section>
+    <section class="vprice" data-test="vprice">
+      <div class="vp1"><span class="pl">買取相場（シュリンク付き未開封・1箱）</span><b class="pv" data-test="vprice-value">${pi ? yen(pi.p) : '相場未取得'}</b>${pi ? changeHtml(pi, true) : ''}</div>
+      ${pi ? `<p class="note" data-test="vprice-src">取得元：${esc(pi.src)}・${esc(dt(pi.at))} に確認（自分で記録した価格）${pi.prev ? `<br>前回（同じ取得元）：${yen(pi.prev.p)}・${esc(dt(pi.prev.at))}` : ''}</p>` : '<p class="note">このBOXの買取価格はまだ記録されていません（0円とは別です）。</p>'}
+      <p class="vev" data-test="vprice-eval">評価額（${n}箱 × 買取相場）<b>${pi ? yen(n * pi.p) : '－'}</b></p>
+      <div class="seg vperiod" role="group" aria-label="グラフの期間">${PERIODS.map(([p, l]) => `<button type="button" data-v="period" data-p="${p}" aria-pressed="${chartPeriod === p}">${l}</button>`).join('')}</div>
+      ${chartHtml(hist, chartPeriod)}
+      ${hist.length ? `<details class="vhist"><summary>価格の記録（${hist.length}件）</summary><ul>${[...hist].reverse().map((r) => `<li><span>${esc(dt(r.at))}</span><span>${esc(r.src)}</span><b>${yen(r.p)}</b>${mine.some((m) => m.at === r.at && m.src === r.src) ? `<button type="button" class="btn small" data-v="delprice" data-at="${esc(r.at)}" data-src="${esc(r.src)}" aria-label="この記録を削除">削除</button>` : ''}</li>`).join('')}</ul></details>` : ''}
+      <button type="button" class="btn" data-v="addprice">買取価格を記録する</button>
+    </section>
+    <div class="vnav">
+      <button type="button" class="btn" data-v="prev" ${viewerIndex <= 0 ? 'disabled' : ''}>‹ 前</button>
+      <button type="button" class="btn" data-v="next" ${viewerIndex < 0 || viewerIndex >= viewerList.length - 1 ? 'disabled' : ''}>次 ›</button>
+    </div>
+  </div>`;
+  $viewer.dataset.id = id;
+}
+
+/** 保存・設定：BOXの画像・手動価格・登録履歴 */
+function boxSettingsHtml() {
+  if (!boxCatalog) return '';
+  const total = boxCatalog.boxes.filter((b) => boxRawImages.has(b.id)).length;
+  const shown = boxCatalog.boxes.filter((b) => b.image).length;
+  const prices = Object.values(B().prices ?? {}).reduce((n, l) => n + l.length, 0);
+  return `<section class="panel" data-test="bsettings">
+      <h2>BOXコレクション</h2>
+      <ul class="pkstat">
+        <li data-k="bimg">BOX写真<b data-test="bimgcount">${shown} / ${boxCatalog.boxes.length} 商品</b></li>
+        <li>保存容量<b data-bsize>${imageMode === 'import' ? '…' : '－'}</b></li>
+        <li>手動で記録したBOXの買取価格<b data-test="bprices">${prices} 件</b></li>
+        <li>BOX登録履歴<b>${(B().history ?? []).length} 件</b></li>
+      </ul>
+      <p class="note">BOX写真は画像パック「<b>ポケモンカードBOX画像集.pccpack</b>」を上の「画像をまとめて取り込む」で取り込むと表示します（写真のあるBOX：${total} 商品。公式サイトで確認できた外箱の写真だけを収録）。写真がないBOXも、商品情報と所持箱数の管理は使えます。</p>
+      <p class="note">BOXの買取相場は、条件に合う無料の取得元が見つかっていないため自動更新していません。BOXの詳細画面の「買取価格を記録する」で、お店で確認したシュリンク付き未開封BOXの買取価格を記録できます。</p>
+      <div class="btns"><a class="btn" href="#/boxes/history">BOX登録履歴を見る</a>${imageMode === 'import' && shown ? '<button type="button" class="btn danger" id="bimgdel">BOX写真を削除</button>' : ''}</div>
+    </section>`;
+}
+
+async function fillBoxSize() {
+  const cell = $main.querySelector('[data-bsize]');
+  if (!cell || imageMode !== 'import' || !('caches' in window)) return;
+  try {
+    const cache = await caches.open(IMAGE_CACHE);
+    let bytes = 0;
+    for (const p of boxRawImages.values()) { const r = await cache.match(new URL(p, location.href).href); if (r) bytes += Number(r.headers.get('Content-Length')) || 0; }
+    cell.textContent = `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+  } catch {}
+}
+
+/** BOX写真だけを削除する（カード画像・パック写真は消さない） */
+async function deleteBoxImages() {
+  const ok = await confirmDialog({ title: 'BOX写真を削除しますか？', body: '<p>この端末に保存したBOX外箱の写真を削除します。カード画像・パック写真・所持箱数は消えません。</p>', ok: '削除する', danger: true });
+  if (!ok) return;
+  const cache = await caches.open(IMAGE_CACHE);
+  for (const p of boxRawImages.values()) await cache.delete(new URL(p, location.href).href);
+  toast('BOX写真を削除しました');
+  setTimeout(() => location.reload(), 500);
+}
+
 // ---------- Service Worker ----------
 
 function registerSW() {
@@ -2154,6 +2547,6 @@ function registerSW() {
 }
 
 // テスト用に公開
-window.__pcc = { get state() { return state; }, get catalog() { return catalog; }, get fullCatalog() { return fullCatalog; }, get feed() { return feed; }, saved: () => saveChain };
+window.__pcc = { get state() { return state; }, get catalog() { return catalog; }, get fullCatalog() { return fullCatalog; }, get feed() { return feed; }, get boxCatalog() { return boxCatalog; }, saved: () => saveChain };
 
 boot();
