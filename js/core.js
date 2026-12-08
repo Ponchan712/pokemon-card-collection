@@ -22,7 +22,7 @@ export const MAX_COUNT = 9999;
  * カード一覧にないIDの所持情報も消さずに残す（集計対象外）。シリーズの入れ替えや更新で一時的に一覧から外れても失わない。
  */
 export function emptyState() {
-  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [], collectionAdds: [] };
+  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [], collectionAdds: [], wants: {} };
 }
 
 // ---------- カード一覧 ----------
@@ -170,6 +170,7 @@ export function normalize(text) {
 export function filterCards(cards, state, filter = {}) {
   const own = filter.own ?? 'all';
   const added = !!filter.added; // 今回の登録で増やしたカードだけ（Ver.1.8.3）
+  const want = !!filter.want; // ほしいカードだけ（Ver.1.9.2）
   const rarity = filter.rarity ?? '';
   const q = normalize(filter.q ?? '');
   const qNum = /^\d+$/.test(q) ? parseInt(q, 10) : null;
@@ -180,6 +181,8 @@ export function filterCards(cards, state, filter = {}) {
     if (own === 'dupes' && n < 2) return false;
     if (rarity && c.rarity !== rarity) return false;
     if (added && sessionDelta(state, c.id) <= 0) return false;
+    if (want && (!isWanted(state, c.id) || n > 0)) return false; // 所持済みは「ほしい」に入れない（「所持済み」との組み合わせは0件）
+    if (filter.series && c.series !== filter.series) return false;
     if (q) {
       const name = normalize(c.name);
       const num = normalize(c.number);
@@ -335,7 +338,8 @@ export function cleanSession(raw) {
   if (!raw.base || typeof raw.base !== 'object' || Array.isArray(raw.base)) return null;
   const base = {};
   for (const [id, n] of Object.entries(raw.base)) if (CARD_ID_RE.test(id) && okCount(n)) base[id] = n;
-  return { id: raw.id, startedAt: raw.startedAt, updatedAt: isIso(raw.updatedAt) ? raw.updatedAt : raw.startedAt, base };
+  const wantsOff = cleanWants(raw.wantsOff);
+  return { id: raw.id, startedAt: raw.startedAt, updatedAt: isIso(raw.updatedAt) ? raw.updatedAt : raw.startedAt, base, ...(Object.keys(wantsOff).length ? { wantsOff } : {}) };
 }
 
 /** 履歴を確かめる（形の正しいものだけ残す。同じ id は1件だけ） */
@@ -357,6 +361,122 @@ export function cleanHistory(raw) {
       addedTypes: items.filter((x) => x.diff > 0).length, added: items.reduce((n, x) => n + Math.max(0, x.diff), 0), removed: items.reduce((n, x) => n + Math.max(0, -x.diff), 0) });
   }
   return out.sort((a, b) => b.endedAt.localeCompare(a.endedAt)).slice(0, HISTORY_MAX);
+}
+
+// ---------- ほしいカード（Ver.1.9.2） ----------
+//
+// wants = { カード管理ID: 登録日時（ISO） }（未所持のカードだけ。コレクションと図鑑で同じIDを使うので、どちらから付けても同じ記録）
+//  - 所持枚数が 0枚 → 1枚以上 になったら、自動で外す（入手したので）。
+//    そのとき、今回の登録（session）の wantsOff に登録日時を控え、同じ登録の中で 0枚に戻したら星を元に戻す（誤操作の取り消し）。
+//    利用者が自分で外した星は控えないので、勝手に戻らない。0枚にしただけでは星を付けない
+//  - 所持枚数・参考資産額・コンプリート率には影響しない
+
+/** ほしいカードに登録しているか */
+export const isWanted = (state, id) => typeof state.wants?.[id] === 'string';
+
+/** ほしいカードの記録を確かめる（{ID: 日時} または [{id, at}]。不正なID・日時は捨てる。同じIDは最初の1件だけ） */
+export function cleanWants(raw, catalog = null) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  const list = Array.isArray(raw) ? raw.map((x) => [x?.id, x?.at]) : Object.entries(raw);
+  for (const [id, at] of list) {
+    if (typeof id !== 'string' || !CARD_ID_RE.test(id) || !isIso(at) || Object.prototype.hasOwnProperty.call(out, id)) continue;
+    if (catalog && !catalog.byId.has(id)) continue;
+    out[id] = new Date(at).toISOString();
+  }
+  return out;
+}
+
+/** 所持済み（1枚以上）のカードの星を外す（復元・読み込みのあと、所持とほしいが食い違わないように） */
+export function dropOwnedWants(state) {
+  const wants = state.wants ?? {};
+  const owned = Object.keys(wants).filter((id) => isOwned(state, id));
+  if (!owned.length) return state.wants ? state : { ...state, wants: {} };
+  const next = { ...wants };
+  for (const id of owned) delete next[id];
+  return { ...state, wants: next };
+}
+
+/**
+ * 星を付ける・外す（利用者の操作）。所持済みのカードには付けられない（Error）。
+ * 自分で操作したカードは、今回の登録の控え（wantsOff）から外す＝あとで勝手に戻さない
+ */
+export function setWant(state, id, on, now = new Date().toISOString()) {
+  if (typeof id !== 'string' || !CARD_ID_RE.test(id)) throw new Error('カード管理IDが正しくありません。');
+  if (on && isOwned(state, id)) throw new Error('所持済みのカードは、ほしいカードに登録できません。');
+  const wants = { ...(state.wants ?? {}) };
+  if (on) { if (!isWanted(state, id)) wants[id] = now; } else delete wants[id];
+  let session = state.session;
+  if (session?.wantsOff && Object.prototype.hasOwnProperty.call(session.wantsOff, id)) {
+    const wantsOff = { ...session.wantsOff };
+    delete wantsOff[id];
+    session = { ...session, wantsOff };
+  }
+  return { ...state, wants, session };
+}
+
+/**
+ * 所持枚数を変えたあとの状態に、ほしいカードの自動解除・復元を反映する（prev＝変える前、next＝変えた後）。
+ * 0枚 → 1枚以上：星を外し、今回の登録に控える。1枚以上 → 0枚：今回の登録で自動解除したものだけ元に戻す
+ */
+export function syncWants(prev, next) {
+  const ids = new Set([...Object.keys(prev.counts ?? {}), ...Object.keys(next.counts ?? {})]);
+  let wants = null, off = null;
+  for (const id of ids) {
+    const a = countOf(prev, id), b = countOf(next, id);
+    if (a === 0 && b > 0 && isWanted(next, id)) {
+      wants ??= { ...next.wants };
+      off ??= { ...(next.session?.wantsOff ?? {}) };
+      off[id] = wants[id];
+      delete wants[id];
+    } else if (a > 0 && b === 0 && next.session?.wantsOff?.[id]) {
+      wants ??= { ...(next.wants ?? {}) };
+      off ??= { ...next.session.wantsOff };
+      wants[id] = off[id];
+      delete off[id];
+    }
+  }
+  if (!wants) return next;
+  const out = { ...next, wants };
+  if (next.session) out.session = { ...next.session, wantsOff: off };
+  return out;
+}
+
+/** 所持枚数の変更をまとめて反映する（今回の登録の増減＋ほしいカードの自動解除・復元） */
+export const applyCounts = (prev, next, now = new Date().toISOString()) => syncWants(prev, withSession(prev, next, now));
+
+/** ほしいカードのカード（図鑑の並び＝シリーズ順・番号順）。図鑑にないIDは数えない（同じカードを二重に数えない） */
+export function wantCards(state, full) {
+  return allCards(full).filter((c) => isWanted(state, c.id) && !isOwned(state, c.id));
+}
+
+/**
+ * ほしいカードの集計：種類数・買取相場の合計（1種類につき1枚分。価格未取得は0円にせず合計から外す）・価格取得済み・未取得の数
+ */
+export function wantStats(state, feed, cards) {
+  let types = 0, priced = 0, sum = 0;
+  for (const c of cards) {
+    if (!isWanted(state, c.id) || isOwned(state, c.id)) continue;
+    types++;
+    const pi = priceInfo(state, feed, c.id);
+    if (pi) { priced++; sum += pi.p; }
+  }
+  return { types, priced, unpriced: types - priced, sum };
+}
+
+/**
+ * ほしいカードの並べ替え。cards はシリーズ順・番号順に並んだもの。
+ * 'series'：シリーズ順（シリーズの中は番号順）／'number'：カード番号順／'high'・'low'：買取価格順（未取得は最後）／'new'・'old'：登録日時順
+ */
+export function sortWants(cards, state, feed, mode = 'series') {
+  const list = cards.map((c, i) => ({ c, i }));
+  if (mode === 'number') list.sort((a, b) => compareNumber(a.c.number, b.c.number) || a.i - b.i);
+  else if (mode === 'high' || mode === 'low') return sortCards(cards, state, feed, mode);
+  else if (mode === 'new' || mode === 'old') {
+    const sign = mode === 'new' ? -1 : 1;
+    list.sort((a, b) => sign * String(state.wants?.[a.c.id] ?? '').localeCompare(String(state.wants?.[b.c.id] ?? '')) || a.i - b.i);
+  }
+  return list.map((x) => x.c);
 }
 
 // ---------- 買取相場（Ver.1.7.0） ----------
@@ -586,6 +706,8 @@ export function exportBackup(state, catalog) {
       ...((state.history ?? []).length ? { history: state.history } : {}),
       // 図鑑からコレクションに追加したシリーズ（Ver.1.9.0）
       ...((state.collectionAdds ?? []).length ? { collectionAdds: state.collectionAdds } : {}),
+      // ほしいカード（Ver.1.9.2）：カード管理ID → 登録日時
+      ...(Object.keys(state.wants ?? {}).length ? { wants: state.wants } : {}),
     },
     null,
     1,
@@ -669,7 +791,14 @@ export function parseBackup(text, catalog) {
     if (!Array.isArray(raw.collectionAdds)) throw new Error('バックアップの中身が壊れています（コレクションに追加したシリーズ）。');
     collectionAdds = cleanCollectionAdds(raw.collectionAdds);
   }
-  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [], collectionAdds: collectionAdds ?? [] };
+  // ほしいカード（Ver.1.9.2 から。なければ null＝この端末の星を残す）。図鑑にないID・不正な日時・重複は読み込まない
+  let wants = null, wantsSkipped = 0;
+  if (raw.wants !== undefined) {
+    if (!raw.wants || typeof raw.wants !== 'object') throw new Error('バックアップの中身が壊れています（ほしいカード）。');
+    wants = cleanWants(raw.wants, catalog);
+    wantsSkipped = (Array.isArray(raw.wants) ? raw.wants.length : Object.keys(raw.wants).length) - Object.keys(wants).length;
+  }
+  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [], collectionAdds: collectionAdds ?? [], wants: wants ?? {} };
   const ids = Object.keys(counts);
   const known = ids.filter((id) => catalog.byId.has(id));
   return {
@@ -686,6 +815,8 @@ export function parseBackup(text, catalog) {
     history,
     session,
     collectionAdds,
+    wants,
+    wantsSkipped,
   };
 }
 
@@ -699,7 +830,7 @@ export function upgradeState(raw) {
     if (!raw.counts || typeof raw.counts !== 'object' || Array.isArray(raw.counts)) return null;
     const counts = {};
     for (const [k, v] of Object.entries(raw.counts)) if (CARD_ID_RE.test(k) && Number.isInteger(v) && v > 0 && v <= MAX_COUNT) counts[k] = v;
-    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history), collectionAdds: cleanCollectionAdds(raw.collectionAdds) };
+    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history), collectionAdds: cleanCollectionAdds(raw.collectionAdds), wants: cleanWants(raw.wants) };
   }
   if (raw.version > FORMAT_VERSION) return null; // 新しい版のデータは読まない（壊さない）
   if (!raw.owned || typeof raw.owned !== 'object' || Array.isArray(raw.owned)) return null;
@@ -723,7 +854,7 @@ export function pickState(cands) {
   if (!v2) return top;
   const counts = {};
   for (const id of Object.keys(top.counts)) counts[id] = Math.max(1, countOf(v2, id));
-  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [], collectionAdds: v2.collectionAdds ?? [] };
+  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [], collectionAdds: v2.collectionAdds ?? [], wants: v2.wants ?? {} };
 }
 
 /** 端末に保存する形。古い版（Ver.1.5.1まで）の画面でも所持・未所持が読めるよう owned も書く */

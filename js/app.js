@@ -6,9 +6,10 @@ import {
   decryptFeed, normalizePassphrase,
   withSession, sessionDelta, sessionStats, sessionItems, endSession, historySeries, statsOf,
   collectionCatalog, canAddToCollection, addSeriesToCollection, compareSeriesCode, normalize,
+  isWanted, setWant, applyCounts, dropOwnedWants, wantCards, wantStats, sortWants, isOwned,
 } from './core.js';
 
-export const APP_VERSION = '1.9.1';
+export const APP_VERSION = '1.9.2';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -337,7 +338,7 @@ async function boot() {
     return;
   }
   const loaded = await store.load();
-  if (loaded) state = loaded.state;
+  if (loaded) state = dropOwnedWants(loaded.state);
   refreshCatalog();
   $save.textContent = loaded ? '保存済み' : '';
   v1Saved = await store.v1Backup();
@@ -558,6 +559,10 @@ function route() {
   // #/s/シリーズコード（all＝全シリーズ）。?r=レアリティ で、そのレアリティに絞り込んで開く
   const m = h.match(/^\/s\/([^/?]+)(?:\?r=([^&]*))?$/);
   if ($viewer.open) $viewer.close();
+  // ほしいカード一覧から離れるときは、スクロール位置を控える（戻ったときに同じ位置から）
+  if (wantsDraw || $main.querySelector('[data-test=wempty]')) wantsScrollY = window.scrollY;
+  wantsDraw = null;
+  wantsDirty = false;
   $back.setAttribute('href', '#/');
   document.querySelectorAll('.tabbar a').forEach((a) => a.removeAttribute('aria-current'));
   const hm = h.match(/^\/history(?:\/([\w-]+))?$/);
@@ -571,6 +576,10 @@ function route() {
     const zc = zm[1] ? decodeURIComponent(zm[1]) : null;
     if (zc && fullCatalog.series.some((s) => s.code === zc)) renderZukanList(zc); else renderZukanHome();
     document.querySelector('.tabbar a[data-tab="zukan"]').setAttribute('aria-current', 'page');
+  } else if (h === '/wants') {
+    renderWants();
+    requestAnimationFrame(() => window.scrollTo(0, wantsScrollY));
+    document.querySelector(`.tabbar a[data-tab="${wantsFrom === 'zukan' ? 'zukan' : 'home'}"]`).setAttribute('aria-current', 'page');
   } else if (h === '/session') {
     renderSessionPage();
     document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
@@ -609,6 +618,7 @@ function renderHome() {
   }
   $main.innerHTML = `${guide}
     <div id="sbarwrap">${sessionBarHtml(allCards(catalog), ALL)}</div>
+    ${wantEntryHtml('home')}
     <section class="panel overall" aria-label="全シリーズの集計">
       <div class="note" style="color:#dfe6f5">全シリーズのコンプリート率</div>
       <div class="rate" data-test="total-rate">${pct(t.rate)}<small>%</small></div>
@@ -635,6 +645,7 @@ function renderHome() {
             <div class="bar" role="progressbar" aria-label="${esc(s.name)}の達成率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${st.rate}"><span style="width:${st.rate}%"></span></div>
             <div class="note sub" data-test="sub">${st.complete ? '<span class="complete">★ COMPLETE</span>' : `未所持 <b data-test="missing">${st.missing}</b> 種類`}・計 <b data-test="copies">${fmt(st.copies)}</b> 枚・重複 <b data-test="dupes">${fmt(st.dupes)}</b> 枚</div>
             <div class="note sub">${valueLineHtml(valueStats(state, feed, s.cards), 'sval')}</div>
+            ${seriesWantHtml(s)}
             ${seriesSessionHtml(s)}
           </div>
           <span class="chev" aria-hidden="true">›</span>
@@ -777,14 +788,69 @@ function qtyHtml(c, cls = 'qty') {
   </div>`;
 }
 
+// ---------- ほしいカード（Ver.1.9.2） ----------
+
+/** Lucide の Star アイコン（ISC ライセンス）。on＝塗りつぶし */
+const STAR_PATH = 'M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z';
+const starSvg = (on, size = 20) => `<svg class="star" width="${size}" height="${size}" viewBox="0 0 24 24" fill="${on ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${STAR_PATH}"/></svg>`;
+
+/** カード画像の右上の星（未所持のカードだけ。所持済みは緑のチェック） */
+function wstarHtml(c, inList = true) {
+  if (isOwned(state, c.id)) return '';
+  const on = isWanted(state, c.id);
+  return `<button type="button" class="wstar${on ? ' on' : ''}"${inList ? ' data-act="want"' : ''} data-want="${esc(c.id)}" aria-pressed="${on}" aria-label="${esc(`${numLabel(c)} ${c.name}`)} を${on ? 'ほしいカードから外す' : 'ほしいカードに登録'}">${starSvg(on)}</button>`;
+}
+
+/** 星を付ける・外す（一覧・図鑑・拡大画面・ほしいカード一覧で共通）。登録した時点で保存する */
+function toggleWant(id) {
+  const on = !isWanted(state, id);
+  try {
+    state = setWant(state, id, on);
+  } catch (err) {
+    toast(err.message, true);
+    return;
+  }
+  persist();
+  updateCell(id);
+  updateZcell(id);
+  updateListHead();
+  if ($viewer.open && $viewer.dataset.id === id) drawViewer(id, viewerFull);
+  wantsChanged();
+  toast(on ? 'ほしいカードに登録しました' : 'ほしいカードから外しました');
+}
+
+/** ほしいカードの数が変わったとき：ほしいカード一覧（拡大画面を開いている間は、閉じたときに）と、件数の表示を更新 */
+let wantsDraw = null;
+let wantsDirty = false;
+function wantsChanged() {
+  if (wantsDraw) { if ($viewer.open) wantsDirty = true; else wantsDraw(); }
+  const n = wantCards(state, fullCatalog).length;
+  $main.querySelectorAll('[data-test=wantcount]').forEach((el) => { el.textContent = fmt(n); });
+  const wf = $main.querySelector('#wantf');
+  if (wf && listSeries) wf.innerHTML = wantLabel(listSeries.cards);
+  const zf = $main.querySelector('#zwantf');
+  if (zf) zf.innerHTML = wantLabel(fullCatalog.series.find((x) => x.code === zf.dataset.code)?.cards ?? []);
+}
+const wantLabel = (cards) => { const n = cards.filter((c) => isWanted(state, c.id) && !isOwned(state, c.id)).length; return `${starSvg(true, 14)} ほしい${n ? `（${n}）` : ''}`; };
+
+/** ホーム（コレクション・図鑑）の「ほしいカード一覧」の入口 */
+function wantEntryHtml(from) {
+  const n = wantCards(state, fullCatalog).length;
+  return `<a class="wentry" href="#/wants" data-from="${from}" data-test="wantentry">
+    <span class="wicon">${starSvg(true, 26)}</span>
+    <span class="wtext"><b>ほしいカード一覧</b><small>全シリーズ <b data-test="wantcount">${fmt(n)}</b> 種類</small></span>
+    <span class="chev" aria-hidden="true">›</span></a>`;
+}
+
 function cellHtml(c) {
   const n = countOf(state, c.id);
   const label = `${numLabel(c)} ${c.name}（${c.rarity}）`;
-  return `<div class="cell${n ? ' owned' : ''}${n > 1 ? ' dupe' : ''}${c.official === false ? ' unofficial' : ''}" data-id="${esc(c.id)}">
+  return `<div class="cell${n ? ' owned' : ''}${n > 1 ? ' dupe' : ''}${!n && isWanted(state, c.id) ? ' want' : ''}${c.official === false ? ' unofficial' : ''}" data-id="${esc(c.id)}">
     <button type="button" class="zoom" data-act="zoom" aria-label="${esc(label)} を拡大表示">
       <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}
         <span class="badge" aria-hidden="true">✓</span></div>
     </button>
+    <span class="wslot">${wstarHtml(c)}</span>
     ${priceHtml(c)}
     <div class="meta"><span>${listSeries?.code === ALL ? `${esc(c.series)} ` : ''}${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
     <div class="cname" title="${esc(c.name)}">${esc(c.name)}</div>
@@ -807,7 +873,9 @@ function updateCell(id) {
   const n = countOf(state, id);
   el.classList.toggle('owned', n > 0);
   el.classList.toggle('dupe', n > 1);
+  el.classList.toggle('want', !n && isWanted(state, id));
   const c = catalog.byId.get(id);
+  el.querySelector('.wslot').innerHTML = wstarHtml(c);
   el.querySelector('.qty').outerHTML = qtyHtml(c);
   el.querySelector('.sdelta').outerHTML = deltaHtml(c);
   el.querySelector('.pr').outerHTML = priceHtml(c);
@@ -855,6 +923,12 @@ function sessionBarHtml(cards, scope) {
       <span>総所持 <b data-k="copies">${fmt(copies)}</b> 枚</span></div>
     <div class="sbbtns"><button type="button" class="btn" data-sb="added">今回追加を見る</button><button type="button" class="btn" data-sb="end" data-test="sb-end">今回の登録を終了する</button></div>
   </section>`;
+}
+
+/** ホーム・図鑑のシリーズ別：ほしいカードの種類数（星のあるシリーズだけ） */
+function seriesWantHtml(s) {
+  const n = wantStats(state, null, s.cards).types;
+  return n ? `<div class="note sub swant" data-test="series-want">${starSvg(true, 13)} ほしい <b>${n}</b> 種類</div>` : '';
 }
 
 /** ホームのシリーズ別：今回の追加（変えたシリーズだけ） */
@@ -996,7 +1070,7 @@ function renderList(code) {
         <button type="button" data-own="missing" aria-pressed="${f.own === 'missing'}">未所持</button>
         <button type="button" data-own="dupes" aria-pressed="${f.own === 'dupes'}">重複あり</button>
       </div>
-      <div class="chips"><button type="button" id="addedf" class="chip" aria-pressed="${!!f.added}">${addedLabel(series.cards)}</button></div>
+      <div class="chips"><button type="button" id="addedf" class="chip" aria-pressed="${!!f.added}">${addedLabel(series.cards)}</button><button type="button" id="wantf" class="chip wchip" aria-pressed="${!!f.want}" data-test="wantf">${wantLabel(series.cards)}</button></div>
       <div class="row2">
         <select id="rarity" aria-label="レアリティで絞り込み">
           <option value="">全レアリティ</option>
@@ -1028,6 +1102,11 @@ function renderList(code) {
     e.currentTarget.setAttribute('aria-pressed', String(f.added));
     draw();
   });
+  $main.querySelector('#wantf').addEventListener('click', (e) => {
+    f.want = !f.want;
+    e.currentTarget.setAttribute('aria-pressed', String(f.want));
+    draw();
+  });
 
   $main.querySelectorAll('.controls .seg button').forEach((b) => b.addEventListener('click', () => {
     f.own = b.dataset.own;
@@ -1044,6 +1123,7 @@ function renderList(code) {
     const id = btn.closest('.cell').dataset.id;
     // 枚数を変えたカードが絞り込みの条件から外れても、誤操作に気づけるようその場に残す（一覧は作り直さない）
     if (btn.dataset.act === 'zoom') openViewer(id);
+    else if (btn.dataset.act === 'want') toggleWant(id); // 星：拡大画面は開かない
     else countAction(id, btn.dataset.act);
   });
 }
@@ -1062,7 +1142,8 @@ async function countAction(id, act) {
 function applyCount(id, n) {
   if (n === countOf(state, id)) return;
   try {
-    state = withSession(state, setCount(state, id, n)); // 今回の登録の増減も同時に記録（同じ保存データなので食い違わない）
+    // 今回の登録の増減と、ほしいカードの自動解除（0枚→1枚以上）・誤操作の取り消し（今回の登録で0枚に戻す）も同時に記録
+    state = applyCounts(state, setCount(state, id, n));
   } catch (err) {
     toast(err.message, true); // 不正な値は保存しない
     return;
@@ -1070,6 +1151,7 @@ function applyCount(id, n) {
   updateCell(id);
   updateListHead();
   if ($viewer.open && $viewer.dataset.id === id) drawViewer(id, viewerFull);
+  wantsChanged();
   persist();
 }
 
@@ -1111,7 +1193,7 @@ function countDialog(c) {
 
 // 閉じたあとは開く前の一覧のスクロール位置に戻す（iPhone でダイアログの開閉時に位置がずれることがあるため）
 let viewerScrollY = null;
-/** 'collection'＝コレクション（枚数・相場あり）／'zukan'＝図鑑（鑑賞だけ） */
+/** 'collection'＝コレクション（枚数・相場あり）／'zukan'＝図鑑（鑑賞だけ）／'wants'＝ほしいカード一覧（コレクションのカードは枚数・相場あり、図鑑だけのカードは鑑賞） */
 let viewerMode = 'collection';
 function openViewer(id, mode = 'collection') {
   viewerMode = mode;
@@ -1124,12 +1206,21 @@ function openViewer(id, mode = 'collection') {
   }
 }
 $viewer.addEventListener('close', () => {
+  // ほしいカード一覧：拡大画面で星を外した・入手したカードは、閉じたときに一覧から外す
+  if (wantsDirty && wantsDraw) { wantsDirty = false; wantsDraw(); }
   if (viewerScrollY === null) return;
   const y = viewerScrollY;
   viewerScrollY = null;
   if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y);
   requestAnimationFrame(() => { if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y); });
 });
+
+/** 拡大画面：ほしいカードの切り替え（所持済みのカードは登録できないので、所持済みと表示） */
+function vwantHtml(c) {
+  if (isOwned(state, c.id)) return '<button type="button" class="btn vwant owned" disabled data-test="vwant">✓ 所持済み（ほしいカードの対象外）</button>';
+  const on = isWanted(state, c.id);
+  return `<button type="button" class="btn vwant${on ? ' on' : ''}" data-v="want" aria-pressed="${on}" data-test="vwant">${starSvg(on)}<span>${on ? 'ほしいカードに登録済み' : 'ほしいカードに登録'}</span></button>`;
+}
 
 /** 拡大画面：今回の増減（登録前 → 今回 → 現在）。変えていないカードは表示しない */
 function vsessionHtml(c) {
@@ -1240,16 +1331,17 @@ function drawViewer(id, full = false) {
   const c = fullCatalog.byId.get(id);
   const series = fullCatalog.series.find((s) => s.code === c.series);
   const pair = !!(c.image && c.crop);
-  const zukan = viewerMode === 'zukan';
+  const zukan = viewerMode === 'zukan' || (viewerMode === 'wants' && !catalog.byId.has(id));
   // 画像は「使える画面の高さ（セーフエリアを除く）」と横幅の両方に収まる大きさにする（切り取らない）
   $viewer.innerHTML = `<div class="vbody">
-    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${(zukan ? 128 : 140) + (c.variant ? 28 : 0) + (pair ? 50 : 0) + (zukan ? 0 : 46)}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
+    <div class="vimgwrap${c.image && c.crop && !full ? ` vcrop-${c.crop}` : ''}${full ? ' vfull' : ''}" style="--ar:${viewerAspect(c, full).toFixed(5)};--vreserve:${(zukan ? 128 : 140) + (c.variant ? 28 : 0) + (pair ? 50 : 0) + (zukan ? 0 : 46) + 52}px">${c.image ? imgHtml(c, { lazy: false, full, alt: c.name }) : faceHtml(c, true)}</div>
     ${c.image && c.crop ? `<button type="button" class="btn vpair" data-v="${full ? 'half' : 'full'}">${full ? `このカード（${esc(numLabel(c))}）だけを表示` : '2枚1組の全体を表示'}</button>` : ''}
     <div class="vinfo">
       <div class="t"><b>${esc(c.name)}</b><span>${esc(series.code)} ${esc(numLabel(c))}・${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}</span></div>
       ${zukan ? '' : qtyHtml(c, 'qty vqty')}
     </div>
     ${zukan ? '' : vsessionHtml(c)}
+    ${vwantHtml(c)}
     <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
     ${zukan ? '' : vpriceHtml(c)}
     ${c.official === false
@@ -1271,6 +1363,7 @@ $viewer.addEventListener('click', (e) => {
   const b = e.target.closest('[data-v]');
   if (!b) return;
   if (b.dataset.v === 'close') $viewer.close();
+  else if (b.dataset.v === 'want') toggleWant(id);
   else if (b.dataset.v === 'period') { chartPeriod = b.dataset.p; drawViewer(id, viewerFull); }
   else if (b.dataset.v === 'addprice') recordPrice(id);
   else if (b.dataset.v === 'delprice') deletePrice(id, b.dataset.at, b.dataset.src);
@@ -1686,6 +1779,7 @@ async function doImport(e) {
       <p>所持済み：<b>${parsed.knownCount}</b> 種類・計 <b>${parsed.copies}</b> 枚（重複 ${parsed.dupes} 枚）${parsed.unknownCount ? `<br>ほかに現在の一覧にないカード ${parsed.unknownCount} 件（集計対象外として保持）` : ''}</p>
       <p>買取価格の記録：${parsed.prices ? `<b data-test="bkprices">${parsed.priceCount}</b> 件（この端末の記録と置き換えます）` : 'なし（この端末の記録はそのまま残します）'}</p>
       <p>カード登録履歴：${parsed.history ? `<b data-test="bkhistory">${parsed.history.length}</b> 件（この端末の履歴と置き換えます）` : 'なし（この端末の履歴はそのまま残します）'}${parsed.session ? '・登録途中の状態あり' : ''}</p>
+      <p>ほしいカード：${parsed.wants ? `<b data-test="bkwants">${Object.keys(parsed.wants).length}</b> 種類（この端末の登録と置き換えます）${parsed.wantsSkipped ? `<br><small>図鑑にないカード・正しくない記録 ${parsed.wantsSkipped} 件は読み込みません</small>` : ''}` : 'なし（この端末の登録はそのまま残します）'}<br><small>復元後に所持済みになるカードの星は外します。</small></p>
       <p class="warn">現在の所持データ（${cur.owned} 種類・計 ${cur.copies} 枚）は、このバックアップの内容に置き換わります。</p>`,
     ok: '復元する',
     danger: true,
@@ -1693,7 +1787,9 @@ async function doImport(e) {
   if (!ok) return;
   await store.keepHistory(state, 'restore');
   // 登録履歴は、バックアップにあれば置き換え、なければこの端末の履歴を残す。登録途中の状態はバックアップのもの（なければ新しく始める）
-  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, collectionAdds: parsed.collectionAdds ?? state.collectionAdds ?? [], updatedAt: state.updatedAt };
+  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, collectionAdds: parsed.collectionAdds ?? state.collectionAdds ?? [], wants: parsed.wants ?? state.wants ?? {}, updatedAt: state.updatedAt };
+  // ほしいカード：旧形式（記録なし）ならこの端末の星を残す。どちらの場合も、復元後に所持済みのカードの星は外す（所持とほしいを食い違わせない）
+  state = dropOwnedWants(state);
   refreshCatalog();
   await persist();
   toast('バックアップから復元しました');
@@ -1710,7 +1806,7 @@ async function doClear() {
   });
   if (!ok) return;
   await store.keepHistory(state, 'clear');
-  state = withSession(state, clearOwned(state, catalog));
+  state = applyCounts(state, clearOwned(state, catalog));
   await persist();
   toast('所持データをすべて解除しました');
   renderSettings();
@@ -1741,6 +1837,7 @@ function renderZukanHome() {
       <p class="note">収録 <b data-test="zseries">${fullCatalog.series.length}</b> シリーズ・<b data-test="zcards">${fmt(total)}</b> 種類。シリーズを選ぶと、カードを番号順に見られます（所持枚数・相場は表示しません）。</p>
       <input id="zq" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="シリーズ名・コードで検索" aria-label="シリーズ名・コードで検索" value="${esc(zukanQuery)}">
     </section>
+    ${wantEntryHtml('zukan')}
     <div id="zgroups">${zukanGroupsHtml(groups)}</div>`;
   $main.querySelector('#zq').addEventListener('input', (e) => {
     zukanQuery = e.target.value;
@@ -1765,6 +1862,7 @@ function zukanGroupsHtml(groups) {
             <div class="name">${esc(s.name)}</div>
             <div class="note sub">${esc(dateJa(s.releaseDate))}発売・<b data-test="zcount">${s.cards.length}</b> 種類</div>
             <div class="note sub" data-test="zimg">画像 ${n === s.cards.length ? `<span class="ok">✓ ${n} / ${s.cards.length}</span>` : `${n} / ${s.cards.length}`}</div>
+            ${seriesWantHtml(s)}
           </div>
           <span class="chev" aria-hidden="true">›</span>
         </a>`;
@@ -1774,7 +1872,7 @@ function zukanGroupsHtml(groups) {
 
 function renderZukanList(code) {
   const s = fullCatalog.series.find((x) => x.code === code);
-  const f = (zfilters[code] ??= { rarity: '', q: '' });
+  const f = (zfilters[code] ??= { rarity: '', q: '', want: false });
   $title.textContent = `図鑑：${s.name}`;
   $back.classList.remove('hidden');
   $back.setAttribute('href', '#/zukan');
@@ -1798,12 +1896,14 @@ function renderZukanList(code) {
         </select>
         <input id="zq2" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="カード名・番号で検索" aria-label="カード名・番号で検索" value="${esc(f.q)}">
       </div>
+      <div class="chips"><button type="button" id="zwantf" class="chip wchip" data-code="${esc(code)}" aria-pressed="${!!f.want}" data-test="zwantf">${wantLabel(s.cards)}</button></div>
     </div>
     <p class="resultinfo" id="zinfo"></p>
     <div class="zgrid" id="zgrid"></div>`;
   const $grid = $main.querySelector('#zgrid');
   const draw = () => {
-    const list = filterCards(s.cards, emptyState(), { rarity: f.rarity, q: f.q });
+    // 所持枚数は使わない（図鑑は鑑賞用）。ほしいカードの記録だけを使う
+    const list = filterCards(s.cards, { ...emptyState(), wants: f.want ? state.wants : {} }, { rarity: f.rarity, q: f.q, want: f.want }).filter((c) => !f.want || !isOwned(state, c.id));
     viewerList = list.map((c) => c.id);
     $main.querySelector('#zinfo').textContent = `${list.length} 種類を表示中（全 ${s.cards.length} 種類）`;
     $grid.innerHTML = list.length ? list.map(zcellHtml).join('') : '<p class="empty">該当するカードはありません</p>';
@@ -1811,20 +1911,39 @@ function renderZukanList(code) {
   draw();
   $main.querySelector('#zrarity').addEventListener('change', (e) => { f.rarity = e.target.value; draw(); });
   $main.querySelector('#zq2').addEventListener('input', (e) => { f.q = e.target.value; draw(); });
+  $main.querySelector('#zwantf').addEventListener('click', (e) => {
+    f.want = !f.want;
+    e.currentTarget.setAttribute('aria-pressed', String(f.want));
+    draw();
+  });
   $grid.addEventListener('click', (e) => {
+    const w = e.target.closest('[data-want]');
+    if (w) { toggleWant(w.dataset.want); return; } // 星：拡大画面は開かない
     const b = e.target.closest('[data-zid]');
     if (b) openViewer(b.dataset.zid, 'zukan');
   });
   $main.querySelector('#zadd')?.addEventListener('click', () => addToCollectionFlow(code));
 }
 
+/** 図鑑のカード：画像の右上に星（未所持）か、所持済みの緑のチェック。所持枚数は表示しない */
 function zcellHtml(c) {
   const label = `${numLabel(c)} ${c.name}（${c.rarity}）`;
-  return `<button type="button" class="zcell" data-zid="${esc(c.id)}" aria-label="${esc(label)} を拡大表示">
-    <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}</div>
+  const own = isOwned(state, c.id);
+  return `<div class="zcell${own ? ' owned' : isWanted(state, c.id) ? ' want' : ''}" data-zid="${esc(c.id)}">
+    <button type="button" class="zzoom" aria-label="${esc(label)} を拡大表示">
+    <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}${own ? '<span class="zown" aria-hidden="true">✓</span>' : ''}</div>
     <div class="zmeta"><span>${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
     <div class="zname">${esc(c.name)}</div>
-  </button>`;
+    </button>
+    <span class="wslot">${wstarHtml(c, false)}</span>
+  </div>`;
+}
+
+/** 図鑑のカード1枚だけを書き換える（スクロール位置はそのまま） */
+function updateZcell(id) {
+  const el = $main.querySelector(`.zcell[data-zid="${CSS.escape(id)}"]`);
+  const c = fullCatalog.byId.get(id);
+  if (el && c) el.outerHTML = zcellHtml(c);
 }
 
 /** 図鑑のシリーズをコレクションに追加する（確認してから。新しいカードは0枚） */
@@ -1905,6 +2024,122 @@ async function deleteZukanImages(code) {
   setTimeout(() => location.reload(), 500);
 }
 
+// ---------- ほしいカード一覧（Ver.1.9.2）：コレクション・図鑑を問わず、星を付けたカードをまとめて表示 ----------
+
+const wf = { q: '', series: '', rarity: '', sort: 'series' };
+const WSORTS = [['series', 'シリーズ順'], ['number', 'カード番号順'], ['high', '買取価格が高い順'], ['low', '買取価格が安い順'], ['new', '登録が新しい順'], ['old', '登録が古い順']];
+/** 入口（コレクション or 図鑑）。戻るボタンと下のタブの表示に使う */
+let wantsFrom = 'home';
+let wantsScrollY = 0;
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[data-from]');
+  if (a) wantsFrom = a.dataset.from === 'zukan' ? 'zukan' : 'home';
+});
+
+/** ほしいカード一覧の1枚：画像・金色の枠と星・シリーズコード・番号・名前・レアリティ・買取相場 */
+function wcellHtml(c) {
+  const pi = priceInfo(state, feed, c.id);
+  const label = `${c.series} ${numLabel(c)} ${c.name}（${c.rarity}）`;
+  return `<div class="zcell wcell want" data-wid="${esc(c.id)}">
+    <button type="button" class="zzoom" aria-label="${esc(label)} を拡大表示">
+    <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}</div>
+    <div class="zmeta"><span><b class="wcode">${esc(c.series)}</b> ${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
+    <div class="zname">${esc(c.name)}</div>
+    <div class="wprice${pi ? '' : ' nop'}" data-test="wprice">${pi ? `買取 <b>${yen(pi.p)}</b>` : '相場未取得'}</div>
+    </button>
+    <span class="wslot">${wstarHtml(c, false)}</span>
+  </div>`;
+}
+
+/** 合計の欄（全体・シリーズ別で共通） */
+function wantSumHtml(st) {
+  return `<span class="wsum">買取相場合計 <b data-k="sum">${st.priced ? yen(st.sum) : '－'}</b></span>
+    <span class="wsub">価格取得済み <b data-k="priced">${st.priced}</b> 種類・未取得 <b data-k="unpriced">${st.unpriced}</b> 種類</span>`;
+}
+
+function renderWants() {
+  $title.textContent = 'ほしいカード一覧';
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', wantsFrom === 'zukan' ? '#/zukan' : '#/');
+  const all = wantCards(state, fullCatalog);
+  if (!all.length) {
+    wantsDraw = null;
+    $main.innerHTML = `<section class="panel wempty" data-test="wempty">
+      <h2 class="whead">${starSvg(true, 24)} ほしいカード一覧</h2>
+      <p><b>ほしいカードはまだ登録されていません</b></p>
+      <p class="note">コレクションや図鑑のカード一覧で、まだ持っていないカードの画像の右上にある <span class="wmini">${starSvg(false, 14)}</span> をタップすると登録できます（カードの拡大画面の「ほしいカードに登録」からも登録できます）。カードを入手して所持枚数を1枚以上にすると、自動で外れます。</p>
+      <div class="btns"><a class="btn" href="#/">コレクションへ</a><a class="btn" href="#/zukan">図鑑へ</a></div></section>`;
+    return;
+  }
+  const seriesWith = fullCatalog.series.filter((s) => s.cards.some((c) => isWanted(state, c.id) && !isOwned(state, c.id))).sort((a, b) => compareSeriesCode(a.code, b.code));
+  if (wf.series && !seriesWith.some((s) => s.code === wf.series)) wf.series = '';
+  const scopeCards = () => (wf.series ? all.filter((c) => c.series === wf.series) : all);
+  const rarities = () => raritiesOf(scopeCards(), fullCatalog.rarityOrder ?? []);
+  if (wf.rarity && !rarities().includes(wf.rarity)) wf.rarity = '';
+  const tot = wantStats(state, feed, all);
+  $main.innerHTML = `
+    <section class="panel whead-panel" data-test="whead">
+      <h2 class="whead">${starSvg(true, 24)} ほしいカード一覧</h2>
+      <div class="wtotal"><span class="wn"><b data-test="wtypes">${fmt(tot.types)}</b> 種類</span>${wantSumHtml(tot).replace('class="wsum"', 'class="wsum" data-test="wsum"').replace('class="wsub"', 'class="wsub" data-test="wsub"')}</div>
+      <p class="note">買取相場合計は、ほしいカードを1種類1枚ずつとして、取得済みの<b>買取価格</b>（お店が買い取る価格）を合計した参考値です。購入に必要な金額ではありません。価格未取得のカードは0円にせず、合計に含めていません。コレクションの参考資産額には加えていません。</p>
+    </section>
+    <details class="panel wseries" data-test="wseries"${seriesWith.length > 1 ? ' open' : ''}><summary>シリーズ別の集計（${seriesWith.length} シリーズ）</summary>
+      <div class="wslist">
+        <button type="button" class="wsrow${wf.series ? '' : ' on'}" data-ws="" data-test="wsrow-all"><span class="wspkg wsall">${starSvg(true, 22)}</span>
+          <span class="wsinfo"><b>全シリーズ</b><span><b data-k="types">${tot.types}</b> 種類・${wantSumHtml(tot)}</span></span></button>
+        ${seriesWith.map((s) => { const st = wantStats(state, feed, s.cards); return `<button type="button" class="wsrow${wf.series === s.code ? ' on' : ''}" data-ws="${esc(s.code)}" data-test="wsrow">
+          <span class="wspkg">${s.package ? `<img src="${esc(s.package)}" alt="" loading="lazy">` : `<span class="wscode">${esc(s.code)}</span>`}</span>
+          <span class="wsinfo"><b>${esc(s.code)} ${esc(s.name)}</b><span><b data-k="types">${st.types}</b> 種類・${wantSumHtml(st)}</span></span></button>`; }).join('')}
+      </div></details>
+    <div class="controls">
+      <input id="wq" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="カード名・番号で検索" aria-label="カード名・番号で検索" value="${esc(wf.q)}">
+      <div class="row3">
+        <select id="wseries" aria-label="シリーズで絞り込み"><option value="">全シリーズ</option>${seriesWith.map((s) => `<option value="${esc(s.code)}"${wf.series === s.code ? ' selected' : ''}>${esc(s.code)} ${esc(s.name)}</option>`).join('')}</select>
+        <select id="wrarity" aria-label="レアリティで絞り込み"></select>
+        <select id="wsort" aria-label="並べ替え">${WSORTS.map(([v, l]) => `<option value="${v}"${wf.sort === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+      </div>
+    </div>
+    <p class="resultinfo" id="winfo"></p>
+    <div class="zgrid" id="wgrid"></div>`;
+  const $grid = $main.querySelector('#wgrid');
+  const $rar = $main.querySelector('#wrarity');
+  const fillRarity = () => {
+    const rs = rarities();
+    if (wf.rarity && !rs.includes(wf.rarity)) wf.rarity = '';
+    $rar.innerHTML = `<option value="">全レアリティ</option>${rs.map((r) => `<option value="${esc(r)}"${wf.rarity === r ? ' selected' : ''}>${esc(rarityLabel(r))}（${scopeCards().filter((c) => c.rarity === r).length}）</option>`).join('')}`;
+  };
+  const draw = () => {
+    const list = sortWants(filterCards(all, state, { q: wf.q, rarity: wf.rarity, series: wf.series }), state, feed, wf.sort);
+    viewerList = list.map((c) => c.id);
+    const st = wantStats(state, feed, list);
+    $main.querySelector('#winfo').innerHTML = `<span data-test="wshown">${list.length}</span> 種類を表示中（ほしいカード 全 ${all.length} 種類）${list.length !== all.length ? `・表示中の買取相場合計 ${st.priced ? yen(st.sum) : '－'}（未取得 ${st.unpriced} 種類）` : ''}`;
+    $grid.innerHTML = list.length ? list.map(wcellHtml).join('') : '<p class="empty">該当するカードはありません</p>';
+  };
+  fillRarity();
+  draw();
+  // 星を外した・入手したカードは一覧から外す（集計も作り直す。スクロール位置はそのまま）
+  wantsDraw = () => { const y = window.scrollY; renderWants(); window.scrollTo(0, y); };
+  $main.querySelector('#wq').addEventListener('input', (e) => { wf.q = e.target.value; draw(); });
+  $main.querySelector('#wseries').addEventListener('change', (e) => { wf.series = e.target.value; fillRarity(); draw(); syncSeriesRows(); });
+  $rar.addEventListener('change', (e) => { wf.rarity = e.target.value; draw(); });
+  $main.querySelector('#wsort').addEventListener('change', (e) => { wf.sort = e.target.value; draw(); });
+  const syncSeriesRows = () => $main.querySelectorAll('[data-ws]').forEach((b) => b.classList.toggle('on', b.dataset.ws === wf.series));
+  $main.querySelectorAll('[data-ws]').forEach((b) => b.addEventListener('click', () => {
+    wf.series = b.dataset.ws;
+    $main.querySelector('#wseries').value = wf.series;
+    fillRarity();
+    draw();
+    syncSeriesRows();
+    $main.querySelector('.controls').scrollIntoView({ block: 'start' });
+  }));
+  $grid.addEventListener('click', (e) => {
+    const w = e.target.closest('[data-want]');
+    if (w) { toggleWant(w.dataset.want); return; }
+    const b = e.target.closest('[data-wid]');
+    if (b) openViewer(b.dataset.wid, 'wants');
+  });
+}
+
 // ---------- Service Worker ----------
 
 function registerSW() {
@@ -1915,6 +2150,6 @@ function registerSW() {
 }
 
 // テスト用に公開
-window.__pcc = { get state() { return state; }, get catalog() { return catalog; }, saved: () => saveChain };
+window.__pcc = { get state() { return state; }, get catalog() { return catalog; }, get fullCatalog() { return fullCatalog; }, get feed() { return feed; }, saved: () => saveChain };
 
 boot();

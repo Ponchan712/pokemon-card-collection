@@ -440,3 +440,79 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .zcell .zname { font-size: 12px; font-weight: 700; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ztable td small { color: var(--muted); font-size: 11px; }
 .btn.small { min-height: 34px; padding: 4px 10px; font-size: 13px; }
+
+/* ---------- ほしいカード（Ver.1.9.2）：金色の枠と星（Lucide Star） ---------- */
+:root { --gold: #e0a400; --gold-ink: #7a5600; --gold-bg: #fff6d6; }
+.star { display: block; flex: none; }
+/* 画像の右上の星：押しやすい大きさ（見た目32px・押せる範囲44px）で、カードを大きく隠さない */
+.wslot { position: absolute; top: 7px; right: 7px; z-index: 2; }
+.zcell { position: relative; }
+.zcell .wslot { top: 4px; right: 4px; }
+.wstar {
+  width: 32px; height: 32px; min-height: 0; padding: 0; border-radius: 50%; border: 0; display: flex; align-items: center; justify-content: center;
+  background: rgba(255,255,255,.92); color: #8a93a6; box-shadow: 0 1px 3px rgba(0,0,0,.3); position: relative; cursor: pointer;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+.wstar::after { content: ""; position: absolute; inset: -6px; }
+.wstar.on { color: var(--gold); background: #fff; }
+.wstar.on .star { filter: drop-shadow(0 0 .5px #7a5600); }
+.cell.want { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold); }
+.zcell.want .img { box-shadow: 0 0 0 3px var(--gold); }
+.zcell .zzoom { display: block; width: 100%; border: 0; background: transparent; padding: 0; text-align: left; color: inherit; font: inherit; cursor: pointer; min-height: 0; }
+.zcell .zown {
+  position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 50%; background: var(--green); color: #fff;
+  display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 15px; box-shadow: 0 0 0 2px #fff;
+}
+.wchip { display: inline-flex; align-items: center; gap: 4px; }
+.wchip .star { color: var(--gold); }
+.wchip[aria-pressed="true"] { background: var(--gold-ink); border-color: var(--gold-ink); }
+.wchip[aria-pressed="true"] .star { color: #ffd84d; }
+.zcontrols .chips { margin-top: 8px; }
+.swant { color: var(--gold-ink); font-weight: 700; display: flex; align-items: center; gap: 3px; }
+.swant .star { color: var(--gold); }
+/* 拡大画面の切り替えボタン */
+.viewer .vwant { width: 100%; min-height: 42px; flex: none; display: flex; align-items: center; justify-content: center; gap: 6px; background: #fff; color: var(--ink); font-weight: 700; }
+.viewer .vwant .star { color: #8a93a6; }
+.viewer .vwant.on { background: var(--gold-bg); border-color: var(--gold); color: var(--gold-ink); }
+.viewer .vwant.on .star { color: var(--gold); }
+.viewer .vwant.owned { opacity: 1; color: var(--green-ink); background: var(--green-bg); border-color: var(--green-bg); font-size: 14px; }
+/* ホーム・図鑑の入口 */
+.wentry { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1.5px solid var(--gold); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 14px; color: inherit; text-decoration: none; }
+.wentry .wicon { color: var(--gold); }
+.wentry .wtext { flex: 1; display: grid; }
+.wentry .wtext > b { font-size: 17px; }
+.wentry .wtext small { color: var(--muted); font-size: 13px; }
+.wentry .wtext small b { color: var(--ink); font-size: 15px; }
+.wentry .chev { color: var(--muted); font-size: 24px; }
+/* ほしいカード一覧 */
+.whead { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.whead .star, .wempty .wmini .star { color: var(--gold); display: inline-block; vertical-align: -2px; }
+.wtotal { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.wtotal .wn b { font-size: 26px; font-variant-numeric: tabular-nums; }
+.wsum b { font-size: 18px; color: var(--gold-ink); font-variant-numeric: tabular-nums; }
+.wsub { font-size: 13px; color: var(--muted); }
+.wsub b { color: var(--ink); }
+.wseries summary { font-weight: 700; cursor: pointer; }
+.wslist { display: grid; gap: 6px; margin-top: 10px; }
+.wsrow { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; background: #fff; border: 1.5px solid var(--border); border-radius: 12px; padding: 6px 10px; font: inherit; color: inherit; cursor: pointer; min-height: 56px; }
+.wsrow.on { border-color: var(--gold); background: var(--gold-bg); }
+.wsrow .wspkg { width: 40px; height: 52px; flex: none; display: flex; align-items: center; justify-content: center; background: #f4f6fa; border-radius: 6px; overflow: hidden; }
+.wsrow .wspkg img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.wsrow .wsall { color: var(--gold); background: var(--gold-bg); }
+.wsrow .wscode { font-size: 11px; font-weight: 800; color: var(--navy); }
+.wsrow .wsinfo { display: grid; gap: 1px; min-width: 0; font-size: 12px; }
+.wsrow .wsinfo > b { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wsrow .wsum b { font-size: 13px; }
+.wsrow .wsub { font-size: 11px; }
+#wq { width: 100%; min-height: 44px; font-size: 16px; border: 1.5px solid var(--border); border-radius: 12px; padding: 8px 10px; background: var(--card); -webkit-appearance: none; appearance: none; }
+.row3 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+.row3 select { width: 100%; min-height: 44px; font-size: 16px; border: 1.5px solid var(--border); border-radius: 12px; padding: 8px 26px 8px 10px; background: var(--card); -webkit-appearance: none; appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 16px) 19px, calc(100% - 11px) 19px; background-size: 5px 5px; background-repeat: no-repeat; }
+.row3 #wsort { grid-column: 1 / -1; }
+@media (min-width: 560px) { .row3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } .row3 #wsort { grid-column: auto; } }
+.wcell .wcode { color: var(--navy); }
+.wcell .wprice { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wcell .wprice b { font-size: 14px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.wcell .wprice.nop { font-size: 11px; }
+/* 低い横向きの画面：「× 閉じる」を押し出さないよう、ほしいカードのボタンは下（前／次の上）へ */
+@media (orientation: landscape) and (max-height: 500px) { .viewer .vwant { order: 1; } .viewer .vnav { order: 2; } }
