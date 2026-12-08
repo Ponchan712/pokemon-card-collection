@@ -10,7 +10,7 @@ import {
   prepareBoxes, emptyBoxes, filterBoxes, sortBoxes, boxStats, totalAssets, BOX_ID_RE,
 } from './core.js';
 
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '2.0.1';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -334,6 +334,7 @@ async function boot() {
     imageMode = fullCatalog.imageMode ?? 'local';
     rawImagePaths = { series: fullCatalog.series.map((s) => ({ package: s.package, cards: s.cards.map((c) => c.image).filter(Boolean) })) };
     await loadBoxes(); // BOXの商品データ（読めなくてもカードの機能はそのまま）
+    await loadUserPhotos(); // 自分で登録したBOX写真（Ver.2.0.1・この端末の中だけ）
     boxRawImages = new Map((boxCatalog?.boxes ?? []).filter((b) => b.image).map((b) => [b.id, b.image]));
     if (imageMode === 'import') {
       // 公開版：画像は配信しない。この端末に画像パックを取り込んだときだけ、端末内の画像を表示する
@@ -1395,6 +1396,7 @@ $viewer.addEventListener('click', (e) => {
   if (!b) return;
   if (b.dataset.v === 'close') $viewer.close();
   else if (b.dataset.v === 'want') toggleWant(id);
+  else if (b.dataset.v === 'bphotodel') deleteUserPhoto(id);
   else if (b.dataset.v === 'period') { chartPeriod = b.dataset.p; drawViewer(id, viewerFull); }
   else if (b.dataset.v === 'addprice') recordPrice(id);
   else if (b.dataset.v === 'delprice') deletePrice(id, b.dataset.at, b.dataset.src);
@@ -1682,7 +1684,9 @@ function renderSettings() {
   $main.querySelectorAll('[data-zdel]').forEach((b) => b.addEventListener('click', () => deleteZukanImages(b.dataset.zdel)));
   fillZukanSizes();
   fillBoxSize();
+  fillUserPhotoSize();
   $main.querySelector('#bimgdel')?.addEventListener('click', deleteBoxImages);
+  $main.querySelector('#bminedel')?.addEventListener('click', deleteAllUserPhotos);
   $main.querySelector('#packdelete')?.addEventListener('click', deletePack);
   $main.querySelector('#pricefetch').addEventListener('click', () => refreshFeed(true));
   $main.querySelector('#pricefile').addEventListener('change', importPriceFile);
@@ -1821,6 +1825,7 @@ async function doImport(e) {
       <p>買取価格の記録：${parsed.prices ? `<b data-test="bkprices">${parsed.priceCount}</b> 件（この端末の記録と置き換えます）` : 'なし（この端末の記録はそのまま残します）'}</p>
       <p>カード登録履歴：${parsed.history ? `<b data-test="bkhistory">${parsed.history.length}</b> 件（この端末の履歴と置き換えます）` : 'なし（この端末の履歴はそのまま残します）'}${parsed.session ? '・登録途中の状態あり' : ''}</p>
       <p>BOXコレクション：${parsed.boxes ? `<b data-test="bkboxes">${Object.keys(parsed.boxes.counts).length}</b> 種類・計 ${Object.values(parsed.boxes.counts).reduce((a, n) => a + n, 0)} 箱・BOX登録履歴 ${parsed.boxes.history.length} 件（この端末のBOXデータと置き換えます）` : 'なし（この端末のBOXデータはそのまま残します）'}</p>
+      <p class="note">自分で登録したBOX写真はバックアップに含まれません（この端末の写真はそのまま残ります）。</p>
       <p>ほしいカード：${parsed.wants ? `<b data-test="bkwants">${Object.keys(parsed.wants).length}</b> 種類（この端末の登録と置き換えます）${parsed.wantsSkipped ? `<br><small>図鑑にないカード・正しくない記録 ${parsed.wantsSkipped} 件は読み込みません</small>` : ''}` : 'なし（この端末の登録はそのまま残します）'}</p>
       <p class="warn">現在の所持データ（${cur.owned} 種類・計 ${cur.copies} 枚）は、このバックアップの内容に置き換わります。</p>`,
     ok: '復元する',
@@ -2219,6 +2224,8 @@ async function loadBoxes() {
 
 /** BOX外箱の写真（横4：縦3の枠に、縦横比を保って全体を収める）。写真がなければ「画像未取得」 */
 function boxImgHtml(b, big = false) {
+  const mine = userPhotos.get(b.id);
+  if (mine) return `<img src="${mine}" alt="${esc(b.name)} BOX（自分で登録した写真）" decoding="async" data-mine="1"${big ? '' : ' loading="lazy"'}>`;
   return b.image
     ? `<img src="${esc(b.image)}" alt="${esc(b.name)} BOX" decoding="async" data-bfallback="1"${big ? '' : ' loading="lazy"'}>`
     : `<span class="bnoimg" data-test="bnoimg"><b>画像未取得</b><small>${esc(b.name)}</small></span>`;
@@ -2471,6 +2478,14 @@ function drawBoxViewer(id, full = false) {
     </div>
     ${d ? `<div class="vsession" data-test="bvsession"><span>登録前 <b>${fmt(n - d)}</b>箱</span><span class="${d > 0 ? 'plus' : 'minus'}">今回 <b>${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}</b>箱</span><span>現在 <b>${fmt(n)}</b>箱</span></div>` : ''}
     <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
+    <section class="vprice bvphoto" data-test="bvphoto">
+      <p class="note">${userPhotos.has(id) ? '<b data-test="bv-mine">自分で登録した写真を表示中</b>（この端末の中だけに保存）' : b.image ? '公式サイトの写真を表示中' : 'このBOXの外箱写真は未取得です。自分で撮った写真を登録できます（この端末の中だけに保存し、送信しません）。'}</p>
+      <div class="btns">
+        <label class="btn" for="bphotofile" data-test="bv-photo">${userPhotos.has(id) ? '写真を変更' : '自分の写真を登録'}</label>
+        <input type="file" id="bphotofile" accept="image/*" class="sr">
+        ${userPhotos.has(id) ? `<button type="button" class="btn danger" data-v="bphotodel" data-test="bv-photodel">${b.image ? '公式の写真に戻す' : '写真を削除'}</button>` : ''}
+      </div>
+    </section>
     <section class="vprice bvinfo" data-test="bvinfo">
       <dl class="hmeta">
         <dt>発売日</dt><dd data-test="bv-date">${b.releaseDate ? esc(dateJa(b.releaseDate)) : '不明'}</dd>
@@ -2507,12 +2522,14 @@ function boxSettingsHtml() {
       <ul class="pkstat">
         <li data-k="bimg">BOX写真<b data-test="bimgcount">${shown} / ${boxCatalog.boxes.length} 商品</b></li>
         <li>保存容量<b data-bsize>${imageMode === 'import' ? '…' : '－'}</b></li>
+        <li>自分で登録したBOX写真<b data-test="bmine">${userPhotos.size} 商品・<span data-bminesize>…</span></b></li>
         <li>手動で記録したBOXの買取価格<b data-test="bprices">${prices} 件</b></li>
         <li>BOX登録履歴<b>${(B().history ?? []).length} 件</b></li>
       </ul>
       <p class="note">BOX写真は画像パック「<b>ポケモンカードBOX画像集.pccpack</b>」を上の「画像をまとめて取り込む」で取り込むと表示します（写真のあるBOX：${total} 商品。公式サイトで確認できた外箱の写真だけを収録）。写真がないBOXも、商品情報と所持箱数の管理は使えます。</p>
       <p class="note">BOXの買取相場は、条件に合う無料の取得元が見つかっていないため自動更新していません。BOXの詳細画面の「買取価格を記録する」で、お店で確認したシュリンク付き未開封BOXの買取価格を記録できます。</p>
-      <div class="btns"><a class="btn" href="#/boxes/history">BOX登録履歴を見る</a>${imageMode === 'import' && shown ? '<button type="button" class="btn danger" id="bimgdel">BOX写真を削除</button>' : ''}</div>
+      <p class="note">自分で登録したBOX写真は、この端末の中だけに保存し、外部には送信しません。<b>バックアップ（JSON）には含まれません</b>（端末を変えるときは、もう一度登録してください）。復元しても、この端末の写真は消えません。</p>
+      <div class="btns"><a class="btn" href="#/boxes/history">BOX登録履歴を見る</a>${imageMode === 'import' && shown ? '<button type="button" class="btn danger" id="bimgdel">BOX写真を削除</button>' : ''}${userPhotos.size ? '<button type="button" class="btn danger" id="bminedel">自分で登録した写真をすべて削除</button>' : ''}</div>
     </section>`;
 }
 
@@ -2535,6 +2552,112 @@ async function deleteBoxImages() {
   for (const p of boxRawImages.values()) await cache.delete(new URL(p, location.href).href);
   toast('BOX写真を削除しました');
   setTimeout(() => location.reload(), 500);
+}
+
+// ---------- 自分で登録するBOX写真（Ver.2.0.1） ----------
+// 写真はこの端末の Cache Storage（pcc-user-photos）だけに保存し、外部へは送信しない。
+// 公式の画像（pcc-images）とは保存場所を分ける：「取り込んだ画像を削除」「BOX写真を削除」では消えない。
+// 大きい写真は長辺 1200px の JPEG に縮小して保存する（縦横比はそのまま。切り取り・引き伸ばしはしない）
+const USER_PHOTO_CACHE = 'pcc-user-photos';
+const userPhotoKey = (id) => new URL(`user-photos/${id}.jpg`, location.href).href;
+/** 商品ID → 表示用の URL（blob:） */
+const userPhotos = new Map();
+
+async function loadUserPhotos() {
+  if (!('caches' in window) || !boxCatalog) return;
+  try {
+    if (!(await caches.has(USER_PHOTO_CACHE))) return; // ないときに空のキャッシュを作らない
+    const c = await caches.open(USER_PHOTO_CACHE);
+    for (const req of await c.keys()) {
+      const id = decodeURIComponent(req.url.split('/').pop().replace(/\.jpg$/, ''));
+      if (!boxCatalog.byId.has(id)) continue;
+      const r = await c.match(req);
+      if (r) userPhotos.set(id, URL.createObjectURL(await r.blob()));
+    }
+  } catch {}
+}
+
+/** 写真を読み込んで縮小する（長辺 1200px まで。小さい写真はそのまま） */
+async function shrinkPhoto(file) {
+  if (!/^image\//.test(file.type || 'image/')) throw new Error('画像ファイルを選んでください。');
+  if (file.size > 40 * 1024 * 1024) throw new Error('写真が大きすぎます（40MBまで）。');
+  let bmp;
+  try {
+    bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch {
+    bmp = await new Promise((ok, ng) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => ng(new Error('この写真は読み込めません（JPEG・PNG などを選んでください）。')); im.src = URL.createObjectURL(file); });
+  }
+  const w0 = bmp.width, h0 = bmp.height;
+  if (!w0 || !h0) throw new Error('この写真は読み込めません。');
+  const k = Math.min(1, 1200 / Math.max(w0, h0));
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(w0 * k);
+  cv.height = Math.round(h0 * k);
+  const g = cv.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, cv.width, cv.height);
+  g.drawImage(bmp, 0, 0, cv.width, cv.height);
+  return new Promise((ok, ng) => cv.toBlob((b) => (b ? ok(b) : ng(new Error('写真を保存できませんでした。'))), 'image/jpeg', 0.85));
+}
+
+document.addEventListener('change', async (e) => {
+  if (e.target.id !== 'bphotofile') return;
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  const id = $viewer.dataset.id;
+  if (!file || !id || !boxCatalog?.byId.has(id)) return;
+  try {
+    const blob = await shrinkPhoto(file);
+    const c = await caches.open(USER_PHOTO_CACHE);
+    await c.put(userPhotoKey(id), new Response(blob, { headers: { 'Content-Type': 'image/jpeg', 'Content-Length': String(blob.size) } }));
+    if (userPhotos.has(id)) URL.revokeObjectURL(userPhotos.get(id));
+    userPhotos.set(id, URL.createObjectURL(blob));
+  } catch (err) {
+    toast(err?.name === 'QuotaExceededError' ? '端末の空き容量が足りません' : (err?.message || '写真を保存できませんでした'), true);
+    return;
+  }
+  toast('写真を登録しました（この端末の中だけに保存）');
+  afterUserPhoto(id);
+});
+
+function afterUserPhoto(id) {
+  if ($viewer.open && $viewer.dataset.id === id) drawViewer(id, viewerFull);
+  const cell = $main.querySelector(`.bcell[data-bid="${CSS.escape(id)}"] .bimg`);
+  if (cell) cell.innerHTML = boxImgHtml(boxCatalog.byId.get(id));
+}
+
+async function deleteUserPhoto(id) {
+  const b = boxCatalog.byId.get(id);
+  const ok = await confirmDialog({ title: b.image ? '公式の写真に戻しますか？' : '写真を削除しますか？', body: `<p>${esc(b.name)} の、自分で登録した写真をこの端末から削除します。${b.image ? '公式サイトの写真の表示に戻ります。' : '「画像未取得」の表示に戻ります。'}所持箱数などは変わりません。</p>`, ok: b.image ? '公式の写真に戻す' : '削除する', danger: true });
+  if (!ok) return;
+  try { await (await caches.open(USER_PHOTO_CACHE)).delete(userPhotoKey(id)); } catch {}
+  if (userPhotos.has(id)) URL.revokeObjectURL(userPhotos.get(id));
+  userPhotos.delete(id);
+  toast(b.image ? '公式の写真に戻しました' : '写真を削除しました');
+  afterUserPhoto(id);
+}
+
+async function deleteAllUserPhotos() {
+  const ok = await confirmDialog({ title: '自分で登録したBOX写真をすべて削除しますか？', body: `<p>この端末に保存した ${userPhotos.size} 商品分の写真を削除します。公式の画像・カード画像・所持箱数は消えません。</p>`, ok: '削除する', danger: true });
+  if (!ok) return;
+  try { await caches.delete(USER_PHOTO_CACHE); } catch {}
+  for (const u of userPhotos.values()) URL.revokeObjectURL(u);
+  userPhotos.clear();
+  toast('自分で登録したBOX写真を削除しました');
+  renderSettings();
+}
+
+async function fillUserPhotoSize() {
+  const el = $main.querySelector('[data-bminesize]');
+  if (!el) return;
+  let bytes = 0;
+  try {
+    if (await caches.has(USER_PHOTO_CACHE)) {
+      const c = await caches.open(USER_PHOTO_CACHE);
+      for (const req of await c.keys()) { const r = await c.match(req); if (r) bytes += Number(r.headers.get('Content-Length')) || 0; }
+    }
+  } catch {}
+  el.textContent = `${(bytes / 1024 / 1024).toFixed(1)}MB`;
 }
 
 // ---------- Service Worker ----------
