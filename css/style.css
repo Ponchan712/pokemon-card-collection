@@ -174,17 +174,10 @@ main {
 @media (min-width: 1240px) { .grid { grid-template-columns: repeat(7, minmax(0, 1fr)); } }
 
 .cell { background: var(--card); border: 2px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; position: relative; }
-.cell.owned { border-color: var(--green); box-shadow: 0 0 0 1px var(--green); }
 .cell .zoom { display: block; padding: 4px; border: 0; background: #f4f6fa; width: 100%; }
 .cell .img { aspect-ratio: 63 / 88; width: 100%; display: flex; align-items: center; justify-content: center; position: relative; }
 .cell .img img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .cell .img .noimg { font-size: 11px; color: var(--muted); padding: 4px; text-align: center; }
-.cell .badge {
-  position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; border-radius: 50%;
-  background: var(--green); color: #fff; display: none; align-items: center; justify-content: center;
-  font-weight: 900; font-size: 15px; box-shadow: 0 0 0 2px #fff;
-}
-.cell.owned .badge { display: flex; }
 .cell .meta { font-size: 11px; color: var(--muted); padding: 3px 6px 0; display: flex; justify-content: space-between; gap: 4px; white-space: nowrap; }
 .cell .meta .rar { font-weight: 800; color: var(--ink); }
 .cell .cname { font-size: 12px; font-weight: 700; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -456,13 +449,7 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .wstar::after { content: ""; position: absolute; inset: -6px; }
 .wstar.on { color: var(--gold); background: #fff; }
 .wstar.on .star { filter: drop-shadow(0 0 .5px #7a5600); }
-.cell.want { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold); }
-.zcell.want .img { box-shadow: 0 0 0 3px var(--gold); }
 .zcell .zzoom { display: block; width: 100%; border: 0; background: transparent; padding: 0; text-align: left; color: inherit; font: inherit; cursor: pointer; min-height: 0; }
-.zcell .zown {
-  position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 50%; background: var(--green); color: #fff;
-  display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 15px; box-shadow: 0 0 0 2px #fff;
-}
 .wchip { display: inline-flex; align-items: center; gap: 4px; }
 .wchip .star { color: var(--gold); }
 .wchip[aria-pressed="true"] { background: var(--gold-ink); border-color: var(--gold-ink); }
@@ -475,7 +462,6 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .viewer .vwant .star { color: #8a93a6; }
 .viewer .vwant.on { background: var(--gold-bg); border-color: var(--gold); color: var(--gold-ink); }
 .viewer .vwant.on .star { color: var(--gold); }
-.viewer .vwant.owned { opacity: 1; color: var(--green-ink); background: var(--green-bg); border-color: var(--green-bg); font-size: 14px; }
 /* ホーム・図鑑の入口 */
 .wentry { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1.5px solid var(--gold); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 14px; color: inherit; text-decoration: none; }
 .wentry .wicon { color: var(--gold); }
@@ -516,3 +502,8 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .wcell .wprice.nop { font-size: 11px; }
 /* 低い横向きの画面：「× 閉じる」を押し出さないよう、ほしいカードのボタンは下（前／次の上）へ */
 @media (orientation: landscape) and (max-height: 500px) { .viewer .vwant { order: 1; } .viewer .vnav { order: 2; } }
+/* ほしいカード一覧：所持枚数（1枚以上は所持枚数部分と同じ緑） */
+.wcell .wown { font-size: 12px; color: var(--muted); }
+.wcell .wown b { font-size: 14px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.wcell .wown.on { color: var(--green-ink); font-weight: 700; }
+.wcell .wown.on b { color: var(--green-ink); }

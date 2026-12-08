@@ -181,7 +181,7 @@ export function filterCards(cards, state, filter = {}) {
     if (own === 'dupes' && n < 2) return false;
     if (rarity && c.rarity !== rarity) return false;
     if (added && sessionDelta(state, c.id) <= 0) return false;
-    if (want && (!isWanted(state, c.id) || n > 0)) return false; // 所持済みは「ほしい」に入れない（「所持済み」との組み合わせは0件）
+    if (want && !isWanted(state, c.id)) return false; // 所持枚数とは無関係（Ver.1.9.3）。「所持済み」と組み合わせると、所持済みのほしいカード
     if (filter.series && c.series !== filter.series) return false;
     if (q) {
       const name = normalize(c.name);
@@ -338,8 +338,7 @@ export function cleanSession(raw) {
   if (!raw.base || typeof raw.base !== 'object' || Array.isArray(raw.base)) return null;
   const base = {};
   for (const [id, n] of Object.entries(raw.base)) if (CARD_ID_RE.test(id) && okCount(n)) base[id] = n;
-  const wantsOff = cleanWants(raw.wantsOff);
-  return { id: raw.id, startedAt: raw.startedAt, updatedAt: isIso(raw.updatedAt) ? raw.updatedAt : raw.startedAt, base, ...(Object.keys(wantsOff).length ? { wantsOff } : {}) };
+  return { id: raw.id, startedAt: raw.startedAt, updatedAt: isIso(raw.updatedAt) ? raw.updatedAt : raw.startedAt, base };
 }
 
 /** 履歴を確かめる（形の正しいものだけ残す。同じ id は1件だけ） */
@@ -363,12 +362,11 @@ export function cleanHistory(raw) {
   return out.sort((a, b) => b.endedAt.localeCompare(a.endedAt)).slice(0, HISTORY_MAX);
 }
 
-// ---------- ほしいカード（Ver.1.9.2） ----------
+// ---------- ほしいカード（Ver.1.9.2・Ver.1.9.3 で所持枚数と独立） ----------
 //
-// wants = { カード管理ID: 登録日時（ISO） }（未所持のカードだけ。コレクションと図鑑で同じIDを使うので、どちらから付けても同じ記録）
-//  - 所持枚数が 0枚 → 1枚以上 になったら、自動で外す（入手したので）。
-//    そのとき、今回の登録（session）の wantsOff に登録日時を控え、同じ登録の中で 0枚に戻したら星を元に戻す（誤操作の取り消し）。
-//    利用者が自分で外した星は控えないので、勝手に戻らない。0枚にしただけでは星を付けない
+// wants = { カード管理ID: 登録日時（ISO） }。コレクションと図鑑で同じIDを使うので、どちらから付けても同じ記録。
+//  - 所持枚数とは完全に独立（所持済みのカードにも付けられる。枚数を変えても星は変わらない）。
+//    星は利用者が明示的に操作したときだけ付く・外れる
 //  - 所持枚数・参考資産額・コンプリート率には影響しない
 
 /** ほしいカードに登録しているか */
@@ -387,67 +385,20 @@ export function cleanWants(raw, catalog = null) {
   return out;
 }
 
-/** 所持済み（1枚以上）のカードの星を外す（復元・読み込みのあと、所持とほしいが食い違わないように） */
-export function dropOwnedWants(state) {
-  const wants = state.wants ?? {};
-  const owned = Object.keys(wants).filter((id) => isOwned(state, id));
-  if (!owned.length) return state.wants ? state : { ...state, wants: {} };
-  const next = { ...wants };
-  for (const id of owned) delete next[id];
-  return { ...state, wants: next };
-}
-
-/**
- * 星を付ける・外す（利用者の操作）。所持済みのカードには付けられない（Error）。
- * 自分で操作したカードは、今回の登録の控え（wantsOff）から外す＝あとで勝手に戻さない
- */
+/** 星を付ける・外す（利用者の操作だけ）。付け直しても最初の登録日時のまま */
 export function setWant(state, id, on, now = new Date().toISOString()) {
   if (typeof id !== 'string' || !CARD_ID_RE.test(id)) throw new Error('カード管理IDが正しくありません。');
-  if (on && isOwned(state, id)) throw new Error('所持済みのカードは、ほしいカードに登録できません。');
   const wants = { ...(state.wants ?? {}) };
   if (on) { if (!isWanted(state, id)) wants[id] = now; } else delete wants[id];
-  let session = state.session;
-  if (session?.wantsOff && Object.prototype.hasOwnProperty.call(session.wantsOff, id)) {
-    const wantsOff = { ...session.wantsOff };
-    delete wantsOff[id];
-    session = { ...session, wantsOff };
-  }
-  return { ...state, wants, session };
+  return { ...state, wants };
 }
 
-/**
- * 所持枚数を変えたあとの状態に、ほしいカードの自動解除・復元を反映する（prev＝変える前、next＝変えた後）。
- * 0枚 → 1枚以上：星を外し、今回の登録に控える。1枚以上 → 0枚：今回の登録で自動解除したものだけ元に戻す
- */
-export function syncWants(prev, next) {
-  const ids = new Set([...Object.keys(prev.counts ?? {}), ...Object.keys(next.counts ?? {})]);
-  let wants = null, off = null;
-  for (const id of ids) {
-    const a = countOf(prev, id), b = countOf(next, id);
-    if (a === 0 && b > 0 && isWanted(next, id)) {
-      wants ??= { ...next.wants };
-      off ??= { ...(next.session?.wantsOff ?? {}) };
-      off[id] = wants[id];
-      delete wants[id];
-    } else if (a > 0 && b === 0 && next.session?.wantsOff?.[id]) {
-      wants ??= { ...(next.wants ?? {}) };
-      off ??= { ...next.session.wantsOff };
-      wants[id] = off[id];
-      delete off[id];
-    }
-  }
-  if (!wants) return next;
-  const out = { ...next, wants };
-  if (next.session) out.session = { ...next.session, wantsOff: off };
-  return out;
-}
+/** 所持枚数の変更をまとめて反映する（今回の登録の増減。ほしいカードは変えない） */
+export const applyCounts = (prev, next, now = new Date().toISOString()) => withSession(prev, next, now);
 
-/** 所持枚数の変更をまとめて反映する（今回の登録の増減＋ほしいカードの自動解除・復元） */
-export const applyCounts = (prev, next, now = new Date().toISOString()) => syncWants(prev, withSession(prev, next, now));
-
-/** ほしいカードのカード（図鑑の並び＝シリーズ順・番号順）。図鑑にないIDは数えない（同じカードを二重に数えない） */
+/** ほしいカードのカード（図鑑の並び＝シリーズ順・番号順。所持済みも含む）。図鑑にないIDは数えない（同じカードを二重に数えない） */
 export function wantCards(state, full) {
-  return allCards(full).filter((c) => isWanted(state, c.id) && !isOwned(state, c.id));
+  return allCards(full).filter((c) => isWanted(state, c.id));
 }
 
 /**
@@ -456,7 +407,7 @@ export function wantCards(state, full) {
 export function wantStats(state, feed, cards) {
   let types = 0, priced = 0, sum = 0;
   for (const c of cards) {
-    if (!isWanted(state, c.id) || isOwned(state, c.id)) continue;
+    if (!isWanted(state, c.id)) continue; // 所持枚数に関係なく1種類1枚分
     types++;
     const pi = priceInfo(state, feed, c.id);
     if (pi) { priced++; sum += pi.p; }

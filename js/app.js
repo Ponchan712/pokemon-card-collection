@@ -6,10 +6,10 @@ import {
   decryptFeed, normalizePassphrase,
   withSession, sessionDelta, sessionStats, sessionItems, endSession, historySeries, statsOf,
   collectionCatalog, canAddToCollection, addSeriesToCollection, compareSeriesCode, normalize,
-  isWanted, setWant, applyCounts, dropOwnedWants, wantCards, wantStats, sortWants, isOwned,
+  isWanted, setWant, applyCounts, wantCards, wantStats, sortWants,
 } from './core.js';
 
-export const APP_VERSION = '1.9.2';
+export const APP_VERSION = '1.9.3';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -338,7 +338,7 @@ async function boot() {
     return;
   }
   const loaded = await store.load();
-  if (loaded) state = dropOwnedWants(loaded.state);
+  if (loaded) state = loaded.state;
   refreshCatalog();
   $save.textContent = loaded ? '保存済み' : '';
   v1Saved = await store.v1Backup();
@@ -794,9 +794,8 @@ function qtyHtml(c, cls = 'qty') {
 const STAR_PATH = 'M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z';
 const starSvg = (on, size = 20) => `<svg class="star" width="${size}" height="${size}" viewBox="0 0 24 24" fill="${on ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${STAR_PATH}"/></svg>`;
 
-/** カード画像の右上の星（未所持のカードだけ。所持済みは緑のチェック） */
+/** カード画像の右上の星（所持枚数に関係なく、すべてのカード） */
 function wstarHtml(c, inList = true) {
-  if (isOwned(state, c.id)) return '';
   const on = isWanted(state, c.id);
   return `<button type="button" class="wstar${on ? ' on' : ''}"${inList ? ' data-act="want"' : ''} data-want="${esc(c.id)}" aria-pressed="${on}" aria-label="${esc(`${numLabel(c)} ${c.name}`)} を${on ? 'ほしいカードから外す' : 'ほしいカードに登録'}">${starSvg(on)}</button>`;
 }
@@ -831,7 +830,7 @@ function wantsChanged() {
   const zf = $main.querySelector('#zwantf');
   if (zf) zf.innerHTML = wantLabel(fullCatalog.series.find((x) => x.code === zf.dataset.code)?.cards ?? []);
 }
-const wantLabel = (cards) => { const n = cards.filter((c) => isWanted(state, c.id) && !isOwned(state, c.id)).length; return `${starSvg(true, 14)} ほしい${n ? `（${n}）` : ''}`; };
+const wantLabel = (cards) => { const n = cards.filter((c) => isWanted(state, c.id)).length; return `${starSvg(true, 14)} ほしい${n ? `（${n}）` : ''}`; };
 
 /** ホーム（コレクション・図鑑）の「ほしいカード一覧」の入口 */
 function wantEntryHtml(from) {
@@ -845,10 +844,9 @@ function wantEntryHtml(from) {
 function cellHtml(c) {
   const n = countOf(state, c.id);
   const label = `${numLabel(c)} ${c.name}（${c.rarity}）`;
-  return `<div class="cell${n ? ' owned' : ''}${n > 1 ? ' dupe' : ''}${!n && isWanted(state, c.id) ? ' want' : ''}${c.official === false ? ' unofficial' : ''}" data-id="${esc(c.id)}">
+  return `<div class="cell${n ? ' owned' : ''}${n > 1 ? ' dupe' : ''}${isWanted(state, c.id) ? ' want' : ''}${c.official === false ? ' unofficial' : ''}" data-id="${esc(c.id)}">
     <button type="button" class="zoom" data-act="zoom" aria-label="${esc(label)} を拡大表示">
-      <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}
-        <span class="badge" aria-hidden="true">✓</span></div>
+      <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}</div>
     </button>
     <span class="wslot">${wstarHtml(c)}</span>
     ${priceHtml(c)}
@@ -873,7 +871,7 @@ function updateCell(id) {
   const n = countOf(state, id);
   el.classList.toggle('owned', n > 0);
   el.classList.toggle('dupe', n > 1);
-  el.classList.toggle('want', !n && isWanted(state, id));
+  el.classList.toggle('want', isWanted(state, id));
   const c = catalog.byId.get(id);
   el.querySelector('.wslot').innerHTML = wstarHtml(c);
   el.querySelector('.qty').outerHTML = qtyHtml(c);
@@ -1142,7 +1140,7 @@ async function countAction(id, act) {
 function applyCount(id, n) {
   if (n === countOf(state, id)) return;
   try {
-    // 今回の登録の増減と、ほしいカードの自動解除（0枚→1枚以上）・誤操作の取り消し（今回の登録で0枚に戻す）も同時に記録
+    // 今回の登録の増減も同時に記録（ほしいカードの星は所持枚数では変えない＝Ver.1.9.3）
     state = applyCounts(state, setCount(state, id, n));
   } catch (err) {
     toast(err.message, true); // 不正な値は保存しない
@@ -1215,9 +1213,8 @@ $viewer.addEventListener('close', () => {
   requestAnimationFrame(() => { if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y); });
 });
 
-/** 拡大画面：ほしいカードの切り替え（所持済みのカードは登録できないので、所持済みと表示） */
+/** 拡大画面：ほしいカードの切り替え（所持枚数に関係なく表示） */
 function vwantHtml(c) {
-  if (isOwned(state, c.id)) return '<button type="button" class="btn vwant owned" disabled data-test="vwant">✓ 所持済み（ほしいカードの対象外）</button>';
   const on = isWanted(state, c.id);
   return `<button type="button" class="btn vwant${on ? ' on' : ''}" data-v="want" aria-pressed="${on}" data-test="vwant">${starSvg(on)}<span>${on ? 'ほしいカードに登録済み' : 'ほしいカードに登録'}</span></button>`;
 }
@@ -1779,7 +1776,7 @@ async function doImport(e) {
       <p>所持済み：<b>${parsed.knownCount}</b> 種類・計 <b>${parsed.copies}</b> 枚（重複 ${parsed.dupes} 枚）${parsed.unknownCount ? `<br>ほかに現在の一覧にないカード ${parsed.unknownCount} 件（集計対象外として保持）` : ''}</p>
       <p>買取価格の記録：${parsed.prices ? `<b data-test="bkprices">${parsed.priceCount}</b> 件（この端末の記録と置き換えます）` : 'なし（この端末の記録はそのまま残します）'}</p>
       <p>カード登録履歴：${parsed.history ? `<b data-test="bkhistory">${parsed.history.length}</b> 件（この端末の履歴と置き換えます）` : 'なし（この端末の履歴はそのまま残します）'}${parsed.session ? '・登録途中の状態あり' : ''}</p>
-      <p>ほしいカード：${parsed.wants ? `<b data-test="bkwants">${Object.keys(parsed.wants).length}</b> 種類（この端末の登録と置き換えます）${parsed.wantsSkipped ? `<br><small>図鑑にないカード・正しくない記録 ${parsed.wantsSkipped} 件は読み込みません</small>` : ''}` : 'なし（この端末の登録はそのまま残します）'}<br><small>復元後に所持済みになるカードの星は外します。</small></p>
+      <p>ほしいカード：${parsed.wants ? `<b data-test="bkwants">${Object.keys(parsed.wants).length}</b> 種類（この端末の登録と置き換えます）${parsed.wantsSkipped ? `<br><small>図鑑にないカード・正しくない記録 ${parsed.wantsSkipped} 件は読み込みません</small>` : ''}` : 'なし（この端末の登録はそのまま残します）'}</p>
       <p class="warn">現在の所持データ（${cur.owned} 種類・計 ${cur.copies} 枚）は、このバックアップの内容に置き換わります。</p>`,
     ok: '復元する',
     danger: true,
@@ -1788,8 +1785,7 @@ async function doImport(e) {
   await store.keepHistory(state, 'restore');
   // 登録履歴は、バックアップにあれば置き換え、なければこの端末の履歴を残す。登録途中の状態はバックアップのもの（なければ新しく始める）
   state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, collectionAdds: parsed.collectionAdds ?? state.collectionAdds ?? [], wants: parsed.wants ?? state.wants ?? {}, updatedAt: state.updatedAt };
-  // ほしいカード：旧形式（記録なし）ならこの端末の星を残す。どちらの場合も、復元後に所持済みのカードの星は外す（所持とほしいを食い違わせない）
-  state = dropOwnedWants(state);
+  // ほしいカード：旧形式（記録なし）ならこの端末の星を残す。所持済みのカードの星もそのまま（所持枚数とは独立）
   refreshCatalog();
   await persist();
   toast('バックアップから復元しました');
@@ -1903,7 +1899,7 @@ function renderZukanList(code) {
   const $grid = $main.querySelector('#zgrid');
   const draw = () => {
     // 所持枚数は使わない（図鑑は鑑賞用）。ほしいカードの記録だけを使う
-    const list = filterCards(s.cards, { ...emptyState(), wants: f.want ? state.wants : {} }, { rarity: f.rarity, q: f.q, want: f.want }).filter((c) => !f.want || !isOwned(state, c.id));
+    const list = filterCards(s.cards, { ...emptyState(), wants: f.want ? state.wants : {} }, { rarity: f.rarity, q: f.q, want: f.want });
     viewerList = list.map((c) => c.id);
     $main.querySelector('#zinfo').textContent = `${list.length} 種類を表示中（全 ${s.cards.length} 種類）`;
     $grid.innerHTML = list.length ? list.map(zcellHtml).join('') : '<p class="empty">該当するカードはありません</p>';
@@ -1925,13 +1921,12 @@ function renderZukanList(code) {
   $main.querySelector('#zadd')?.addEventListener('click', () => addToCollectionFlow(code));
 }
 
-/** 図鑑のカード：画像の右上に星（未所持）か、所持済みの緑のチェック。所持枚数は表示しない */
+/** 図鑑のカード：画像の右上に星（すべてのカード）。所持枚数・チェックマークは表示しない */
 function zcellHtml(c) {
   const label = `${numLabel(c)} ${c.name}（${c.rarity}）`;
-  const own = isOwned(state, c.id);
-  return `<div class="zcell${own ? ' owned' : isWanted(state, c.id) ? ' want' : ''}" data-zid="${esc(c.id)}">
+  return `<div class="zcell${isWanted(state, c.id) ? ' want' : ''}" data-zid="${esc(c.id)}">
     <button type="button" class="zzoom" aria-label="${esc(label)} を拡大表示">
-    <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}${own ? '<span class="zown" aria-hidden="true">✓</span>' : ''}</div>
+    <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}</div>
     <div class="zmeta"><span>${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
     <div class="zname">${esc(c.name)}</div>
     </button>
@@ -2026,7 +2021,7 @@ async function deleteZukanImages(code) {
 
 // ---------- ほしいカード一覧（Ver.1.9.2）：コレクション・図鑑を問わず、星を付けたカードをまとめて表示 ----------
 
-const wf = { q: '', series: '', rarity: '', sort: 'series' };
+const wf = { q: '', series: '', rarity: '', sort: 'series', own: 'all' };
 const WSORTS = [['series', 'シリーズ順'], ['number', 'カード番号順'], ['high', '買取価格が高い順'], ['low', '買取価格が安い順'], ['new', '登録が新しい順'], ['old', '登録が古い順']];
 /** 入口（コレクション or 図鑑）。戻るボタンと下のタブの表示に使う */
 let wantsFrom = 'home';
@@ -2040,12 +2035,13 @@ document.addEventListener('click', (e) => {
 function wcellHtml(c) {
   const pi = priceInfo(state, feed, c.id);
   const label = `${c.series} ${numLabel(c)} ${c.name}（${c.rarity}）`;
-  return `<div class="zcell wcell want" data-wid="${esc(c.id)}">
+  return `<div class="zcell wcell" data-wid="${esc(c.id)}">
     <button type="button" class="zzoom" aria-label="${esc(label)} を拡大表示">
     <div class="img">${c.image ? imgHtml(c) : faceHtml(c)}</div>
     <div class="zmeta"><span><b class="wcode">${esc(c.series)}</b> ${esc(numLabel(c))}</span><span class="rar">${esc(c.rarity)}</span></div>
     <div class="zname">${esc(c.name)}</div>
     <div class="wprice${pi ? '' : ' nop'}" data-test="wprice">${pi ? `買取 <b>${yen(pi.p)}</b>` : '相場未取得'}</div>
+    <div class="wown${countOf(state, c.id) ? ' on' : ''}" data-test="wown">所持 <b>${fmt(countOf(state, c.id))}</b>枚</div>
     </button>
     <span class="wslot">${wstarHtml(c, false)}</span>
   </div>`;
@@ -2067,11 +2063,11 @@ function renderWants() {
     $main.innerHTML = `<section class="panel wempty" data-test="wempty">
       <h2 class="whead">${starSvg(true, 24)} ほしいカード一覧</h2>
       <p><b>ほしいカードはまだ登録されていません</b></p>
-      <p class="note">コレクションや図鑑のカード一覧で、まだ持っていないカードの画像の右上にある <span class="wmini">${starSvg(false, 14)}</span> をタップすると登録できます（カードの拡大画面の「ほしいカードに登録」からも登録できます）。カードを入手して所持枚数を1枚以上にすると、自動で外れます。</p>
+      <p class="note">コレクションや図鑑のカード一覧で、まだ持っていないカードの画像の右上にある <span class="wmini">${starSvg(false, 14)}</span> をタップすると登録できます（カードの拡大画面の「ほしいカードに登録」からも登録できます）。所持済みのカードにも付けられます（星は自分で外すまでそのまま残ります）。</p>
       <div class="btns"><a class="btn" href="#/">コレクションへ</a><a class="btn" href="#/zukan">図鑑へ</a></div></section>`;
     return;
   }
-  const seriesWith = fullCatalog.series.filter((s) => s.cards.some((c) => isWanted(state, c.id) && !isOwned(state, c.id))).sort((a, b) => compareSeriesCode(a.code, b.code));
+  const seriesWith = fullCatalog.series.filter((s) => s.cards.some((c) => isWanted(state, c.id))).sort((a, b) => compareSeriesCode(a.code, b.code));
   if (wf.series && !seriesWith.some((s) => s.code === wf.series)) wf.series = '';
   const scopeCards = () => (wf.series ? all.filter((c) => c.series === wf.series) : all);
   const rarities = () => raritiesOf(scopeCards(), fullCatalog.rarityOrder ?? []);
@@ -2092,6 +2088,9 @@ function renderWants() {
           <span class="wsinfo"><b>${esc(s.code)} ${esc(s.name)}</b><span><b data-k="types">${st.types}</b> 種類・${wantSumHtml(st)}</span></span></button>`; }).join('')}
       </div></details>
     <div class="controls">
+      <div class="seg" role="group" aria-label="表示するほしいカード" data-test="wown-seg">
+        ${[['all', 'すべて'], ['missing', '未所持'], ['owned', '所持済み']].map(([v, l]) => `<button type="button" data-wown="${v}" aria-pressed="${wf.own === v}">${l}</button>`).join('')}
+      </div>
       <input id="wq" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="カード名・番号で検索" aria-label="カード名・番号で検索" value="${esc(wf.q)}">
       <div class="row3">
         <select id="wseries" aria-label="シリーズで絞り込み"><option value="">全シリーズ</option>${seriesWith.map((s) => `<option value="${esc(s.code)}"${wf.series === s.code ? ' selected' : ''}>${esc(s.code)} ${esc(s.name)}</option>`).join('')}</select>
@@ -2109,7 +2108,7 @@ function renderWants() {
     $rar.innerHTML = `<option value="">全レアリティ</option>${rs.map((r) => `<option value="${esc(r)}"${wf.rarity === r ? ' selected' : ''}>${esc(rarityLabel(r))}（${scopeCards().filter((c) => c.rarity === r).length}）</option>`).join('')}`;
   };
   const draw = () => {
-    const list = sortWants(filterCards(all, state, { q: wf.q, rarity: wf.rarity, series: wf.series }), state, feed, wf.sort);
+    const list = sortWants(filterCards(all, state, { q: wf.q, rarity: wf.rarity, series: wf.series, own: wf.own }), state, feed, wf.sort);
     viewerList = list.map((c) => c.id);
     const st = wantStats(state, feed, list);
     $main.querySelector('#winfo').innerHTML = `<span data-test="wshown">${list.length}</span> 種類を表示中（ほしいカード 全 ${all.length} 種類）${list.length !== all.length ? `・表示中の買取相場合計 ${st.priced ? yen(st.sum) : '－'}（未取得 ${st.unpriced} 種類）` : ''}`;
@@ -2122,6 +2121,11 @@ function renderWants() {
   $main.querySelector('#wq').addEventListener('input', (e) => { wf.q = e.target.value; draw(); });
   $main.querySelector('#wseries').addEventListener('change', (e) => { wf.series = e.target.value; fillRarity(); draw(); syncSeriesRows(); });
   $rar.addEventListener('change', (e) => { wf.rarity = e.target.value; draw(); });
+  $main.querySelectorAll('[data-wown]').forEach((b) => b.addEventListener('click', () => {
+    wf.own = b.dataset.wown;
+    $main.querySelectorAll('[data-wown]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    draw();
+  }));
   $main.querySelector('#wsort').addEventListener('change', (e) => { wf.sort = e.target.value; draw(); });
   const syncSeriesRows = () => $main.querySelectorAll('[data-ws]').forEach((b) => b.classList.toggle('on', b.dataset.ws === wf.series));
   $main.querySelectorAll('[data-ws]').forEach((b) => b.addEventListener('click', () => {
