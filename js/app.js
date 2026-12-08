@@ -10,7 +10,7 @@ import {
   prepareBoxes, emptyBoxes, filterBoxes, sortBoxes, boxStats, totalAssets, BOX_ID_RE,
 } from './core.js';
 
-export const APP_VERSION = '2.0.1';
+export const APP_VERSION = '2.0.2';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -2350,7 +2350,7 @@ function renderBoxes() {
     <p class="resultinfo" id="binfo"></p>
     <div class="bgrid" id="bgrid"></div>
     <p class="note histlink"><a href="#/boxes/history" data-test="bhistlink">BOX登録履歴 ›</a></p>
-    <p class="note">BOXコレクションは、シュリンク付き未開封BOXの所持箱数を管理します。商品情報は${esc(boxCatalog.source)}（${esc(boxCatalog.dataVersion)} 確認）。定価・商品コード・写真は、公式に確認できたものだけ表示しています。</p>`;
+    <p class="note">BOXコレクションは、シュリンク付き未開封BOXの所持箱数を管理します。商品情報は${esc(boxCatalog.source)}（${esc(boxCatalog.dataVersion)} 確認）。定価・商品コードは公式に確認できたものだけ、写真は商品名と外箱を照合できたものだけ表示しています。</p>`;
   const $grid = $main.querySelector('#bgrid');
   const draw = () => {
     const list = sortBoxes(filterBoxes(boxCatalog.boxes, B(), bf), B(), null, bf.sort);
@@ -2479,11 +2479,11 @@ function drawBoxViewer(id, full = false) {
     ${d ? `<div class="vsession" data-test="bvsession"><span>登録前 <b>${fmt(n - d)}</b>箱</span><span class="${d > 0 ? 'plus' : 'minus'}">今回 <b>${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}</b>箱</span><span>現在 <b>${fmt(n)}</b>箱</span></div>` : ''}
     <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
     <section class="vprice bvphoto" data-test="bvphoto">
-      <p class="note">${userPhotos.has(id) ? '<b data-test="bv-mine">自分で登録した写真を表示中</b>（この端末の中だけに保存）' : b.image ? '公式サイトの写真を表示中' : 'このBOXの外箱写真は未取得です。自分で撮った写真を登録できます（この端末の中だけに保存し、送信しません）。'}</p>
+      <p class="note">${userPhotos.has(id) ? '<b data-test="bv-mine">自分で登録した写真を表示中</b>（この端末の中だけに保存）' : b.image ? `取り込んだBOX写真を表示中（出典：${esc(b.imageSource ?? '公式サイト')}）` : 'このBOXの外箱写真は未取得です。自分で撮った写真を登録できます（この端末の中だけに保存し、送信しません）。'}</p>
       <div class="btns">
         <label class="btn" for="bphotofile" data-test="bv-photo">${userPhotos.has(id) ? '写真を変更' : '自分の写真を登録'}</label>
         <input type="file" id="bphotofile" accept="image/*" class="sr">
-        ${userPhotos.has(id) ? `<button type="button" class="btn danger" data-v="bphotodel" data-test="bv-photodel">${b.image ? '公式の写真に戻す' : '写真を削除'}</button>` : ''}
+        ${userPhotos.has(id) ? `<button type="button" class="btn danger" data-v="bphotodel" data-test="bv-photodel">${b.image ? '元の写真に戻す' : '写真を削除'}</button>` : ''}
       </div>
     </section>
     <section class="vprice bvinfo" data-test="bvinfo">
@@ -2526,7 +2526,7 @@ function boxSettingsHtml() {
         <li>手動で記録したBOXの買取価格<b data-test="bprices">${prices} 件</b></li>
         <li>BOX登録履歴<b>${(B().history ?? []).length} 件</b></li>
       </ul>
-      <p class="note">BOX写真は画像パック「<b>ポケモンカードBOX画像集.pccpack</b>」を上の「画像をまとめて取り込む」で取り込むと表示します（写真のあるBOX：${total} 商品。公式サイトで確認できた外箱の写真だけを収録）。写真がないBOXも、商品情報と所持箱数の管理は使えます。</p>
+      <p class="note">BOX写真は画像パック「<b>ポケモンカードBOX画像集.pccpack</b>」を上の「画像をまとめて取り込む」で取り込むと表示します（写真のあるBOX：${total} 商品。公式サイトと通販サイトの商品ページで、商品名・JANコード・外箱を照合した写真だけを収録）。写真がないBOXも、商品情報と所持箱数の管理は使えます。</p>
       <p class="note">BOXの買取相場は、条件に合う無料の取得元が見つかっていないため自動更新していません。BOXの詳細画面の「買取価格を記録する」で、お店で確認したシュリンク付き未開封BOXの買取価格を記録できます。</p>
       <p class="note">自分で登録したBOX写真は、この端末の中だけに保存し、外部には送信しません。<b>バックアップ（JSON）には含まれません</b>（端末を変えるときは、もう一度登録してください）。復元しても、この端末の写真は消えません。</p>
       <div class="btns"><a class="btn" href="#/boxes/history">BOX登録履歴を見る</a>${imageMode === 'import' && shown ? '<button type="button" class="btn danger" id="bimgdel">BOX写真を削除</button>' : ''}${userPhotos.size ? '<button type="button" class="btn danger" id="bminedel">自分で登録した写真をすべて削除</button>' : ''}</div>
@@ -2628,12 +2628,12 @@ function afterUserPhoto(id) {
 
 async function deleteUserPhoto(id) {
   const b = boxCatalog.byId.get(id);
-  const ok = await confirmDialog({ title: b.image ? '公式の写真に戻しますか？' : '写真を削除しますか？', body: `<p>${esc(b.name)} の、自分で登録した写真をこの端末から削除します。${b.image ? '公式サイトの写真の表示に戻ります。' : '「画像未取得」の表示に戻ります。'}所持箱数などは変わりません。</p>`, ok: b.image ? '公式の写真に戻す' : '削除する', danger: true });
+  const ok = await confirmDialog({ title: b.image ? '元の写真に戻しますか？' : '写真を削除しますか？', body: `<p>${esc(b.name)} の、自分で登録した写真をこの端末から削除します。${b.image ? '取り込んだBOX写真の表示に戻ります。' : '「画像未取得」の表示に戻ります。'}所持箱数などは変わりません。</p>`, ok: b.image ? '元の写真に戻す' : '削除する', danger: true });
   if (!ok) return;
   try { await (await caches.open(USER_PHOTO_CACHE)).delete(userPhotoKey(id)); } catch {}
   if (userPhotos.has(id)) URL.revokeObjectURL(userPhotos.get(id));
   userPhotos.delete(id);
-  toast(b.image ? '公式の写真に戻しました' : '写真を削除しました');
+  toast(b.image ? '元の写真に戻しました' : '写真を削除しました');
   afterUserPhoto(id);
 }
 
