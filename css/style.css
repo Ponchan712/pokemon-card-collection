@@ -521,8 +521,10 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 @media (min-width: 1240px) { .bgrid { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
 /* 写真の枠は横4：縦3・白い背景。写真は縦横比を保って全体を収める（引き伸ばし・切り落としなし） */
 .bcell .zoom { background: #fff; padding: 6px; }
-.bimg { aspect-ratio: 4 / 3; width: 100%; display: flex; align-items: center; justify-content: center; background: #fff; overflow: hidden; }
-.bimg img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; display: block; }
+.bimg { aspect-ratio: 4 / 3; width: 100%; display: flex; align-items: center; justify-content: center; background: #fff; overflow: hidden; position: relative; }
+/* 写真は枠いっぱいに置いて object-fit: contain で全体を収める（Ver.2.0.3）。
+   以前の max-height: 100% は、iPhone（WebKit）で縦横比から高さが決まる枠に対して効かず、上下が切れることがあった */
+.bimg img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
 .bnoimg { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 8px; text-align: center; border: 1.5px dashed var(--border); border-radius: 8px; background: #f7f8fb; color: var(--muted); }
 .bnoimg b { font-size: 13px; }
 .bnoimg small { font-size: 11px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; color: var(--ink); }

@@ -10,7 +10,7 @@ import {
   prepareBoxes, emptyBoxes, filterBoxes, sortBoxes, boxStats, totalAssets, BOX_ID_RE,
 } from './core.js';
 
-export const APP_VERSION = '2.0.2';
+export const APP_VERSION = '2.0.3';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -2223,11 +2223,18 @@ async function loadBoxes() {
 }
 
 /** BOX外箱の写真（横4：縦3の枠に、縦横比を保って全体を収める）。写真がなければ「画像未取得」 */
+/**
+ * BOX写真のアドレスに、画像を取り込んだ日時を付ける（Ver.2.0.3）。
+ * 画像集を取り込み直したとき、iPhone（WebKit）が同じアドレスの古い画像をメモリから表示し続けないようにするため。
+ * Service Worker は付加部分を無視して端末内の画像を返す（オフラインでも表示できる）
+ */
+const boxImgSrc = (b) => (packInfo?.importedAt ? `${b.image}?v=${encodeURIComponent(packInfo.importedAt)}` : b.image);
+
 function boxImgHtml(b, big = false) {
   const mine = userPhotos.get(b.id);
   if (mine) return `<img src="${mine}" alt="${esc(b.name)} BOX（自分で登録した写真）" decoding="async" data-mine="1"${big ? '' : ' loading="lazy"'}>`;
   return b.image
-    ? `<img src="${esc(b.image)}" alt="${esc(b.name)} BOX" decoding="async" data-bfallback="1"${big ? '' : ' loading="lazy"'}>`
+    ? `<img src="${esc(boxImgSrc(b))}" alt="${esc(b.name)} BOX" decoding="async" data-bfallback="1"${big ? '' : ' loading="lazy"'}>`
     : `<span class="bnoimg" data-test="bnoimg"><b>画像未取得</b><small>${esc(b.name)}</small></span>`;
 }
 
