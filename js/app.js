@@ -8,9 +8,10 @@ import {
   collectionCatalog, canAddToCollection, addSeriesToCollection, compareSeriesCode, normalize,
   isWanted, setWant, applyCounts, wantCards, wantStats, sortWants,
   prepareBoxes, emptyBoxes, filterBoxes, sortBoxes, boxStats, totalAssets, BOX_ID_RE,
+  boxImagePath, sniffImageType,
 } from './core.js';
 
-export const APP_VERSION = '2.0.3';
+export const APP_VERSION = '2.0.4';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -157,6 +158,13 @@ async function readPackHeader(file) {
       throw new Error(`画像パックの中身が正しくありません（${String(f.path).slice(0, 40)}）。`);
     }
     (icon ? icons : images).push(icon ? { ...f, name: icon[1] } : f);
+  }
+  // BOX写真（Ver.2.0.4）：中身の先頭を読み、見出しの形式と一致しない（画像でない・形式が違う）ものは拒否する。
+  // 件数が多いカード画像集は従来どおり（読み込みに時間をかけない）
+  for (const f of images) {
+    if (!f.path.startsWith('images/boxes/')) continue;
+    const head = new Uint8Array(await file.slice(base + f.offset, base + f.offset + 12).arrayBuffer());
+    if (sniffImageType(head) !== f.type) throw new Error(`画像パックの中身が正しくありません（${String(f.path).slice(0, 40)}：画像の形式が違います）。`);
   }
   // ホーム画面アイコンは5種類そろっているときだけ使う
   if (icons.length && new Set(icons.map((f) => f.name)).size !== ICON_SIZES.length) throw new Error('画像パックのホーム画面アイコンが足りません。');
@@ -337,6 +345,13 @@ async function boot() {
     await loadUserPhotos(); // 自分で登録したBOX写真（Ver.2.0.1・この端末の中だけ）
     boxRawImages = new Map((boxCatalog?.boxes ?? []).filter((b) => b.image).map((b) => [b.id, b.image]));
     if (imageMode === 'import') {
+      // Ver.2.0.4：公開版では、全商品に正規の画像の置き場所（images/boxes/〈商品ID〉.jpg）を決める。
+      // 画像未取得の商品も画像集から取り込めるようにするため（既存商品の画像の追加だけでは、アプリの更新が要らない）。
+      // 表示するのは、この端末に実際に取り込んだ画像だけ（下の stripMissingImages で、ない画像は「画像未取得」に戻す）
+      for (const b of boxCatalog?.boxes ?? []) {
+        b.image = b.image ?? boxImagePath(b.id);
+        boxRawImages.set(b.id, b.image);
+      }
       // 公開版：画像は配信しない。この端末に画像パックを取り込んだときだけ、端末内の画像を表示する
       packInfo = await readPackInfo();
       if (!packInfo) stripImages();
@@ -2486,7 +2501,7 @@ function drawBoxViewer(id, full = false) {
     ${d ? `<div class="vsession" data-test="bvsession"><span>登録前 <b>${fmt(n - d)}</b>箱</span><span class="${d > 0 ? 'plus' : 'minus'}">今回 <b>${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}</b>箱</span><span>現在 <b>${fmt(n)}</b>箱</span></div>` : ''}
     <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
     <section class="vprice bvphoto" data-test="bvphoto">
-      <p class="note">${userPhotos.has(id) ? '<b data-test="bv-mine">自分で登録した写真を表示中</b>（この端末の中だけに保存）' : b.image ? `取り込んだBOX写真を表示中（出典：${esc(b.imageSource ?? '公式サイト')}）` : 'このBOXの外箱写真は未取得です。自分で撮った写真を登録できます（この端末の中だけに保存し、送信しません）。'}</p>
+      <p class="note">${userPhotos.has(id) ? '<b data-test="bv-mine">自分で登録した写真を表示中</b>（この端末の中だけに保存）' : b.image ? `取り込んだBOX写真を表示中（出典：${esc(b.imageSource ?? 'BOX画像集')}）` : 'このBOXの外箱写真は未取得です。自分で撮った写真を登録できます（この端末の中だけに保存し、送信しません）。'}</p>
       <div class="btns">
         <label class="btn" for="bphotofile" data-test="bv-photo">${userPhotos.has(id) ? '写真を変更' : '自分の写真を登録'}</label>
         <input type="file" id="bphotofile" accept="image/*" class="sr">
