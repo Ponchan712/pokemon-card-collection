@@ -9,9 +9,10 @@ import {
   isWanted, setWant, applyCounts, wantCards, wantStats, sortWants,
   prepareBoxes, emptyBoxes, filterBoxes, sortBoxes, boxStats, totalAssets, BOX_ID_RE,
   boxImagePath, sniffImageType,
+  preparePsa, emptyPsa, filterPsa, sortPsa, psaStats, parsePsaFeed, psaImagePath, psaRefPath, PSA_ID_RE, PSA_BANDS,
 } from './core.js';
 
-export const APP_VERSION = '2.0.4';
+export const APP_VERSION = '2.1.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -94,6 +95,7 @@ function stripImages() {
     for (const c of s.cards) c.image = null;
   }
   for (const b of boxCatalog?.boxes ?? []) b.image = null;
+  for (const c of psaCatalog?.cards ?? []) { c.image = null; c.refImage = null; }
 }
 
 /** この端末に取り込み済みの画像の場所（画像パックを取り込んだ画像キャッシュの中身） */
@@ -115,6 +117,10 @@ async function stripMissingImages() {
     for (const c of s.cards) if (c.image && !have.has(c.image)) { c.image = null; missing++; }
   }
   for (const b of boxCatalog?.boxes ?? []) if (b.image && !have.has(b.image)) b.image = null; // BOX写真（未取り込みは「画像未取得」）
+  for (const c of psaCatalog?.cards ?? []) {
+    if (c.image && !have.has(c.image)) c.image = null; // PSA10（未取り込みは「画像未取得」）
+    if (c.refImage && !have.has(c.refImage)) c.refImage = null;
+  }
   return missing;
 }
 
@@ -126,6 +132,8 @@ function knownImagePaths() {
     for (const p of s.cards) set.set(p, true);
   }
   for (const p of boxRawImages.values()) set.set(p, true);
+  for (const p of psaRawImages.values()) set.set(p, true);
+  for (const p of psaRefImages.values()) set.set(p, true);
   return set;
 }
 let rawImagePaths = { series: [] };
@@ -162,7 +170,7 @@ async function readPackHeader(file) {
   // BOX写真（Ver.2.0.4）：中身の先頭を読み、見出しの形式と一致しない（画像でない・形式が違う）ものは拒否する。
   // 件数が多いカード画像集は従来どおり（読み込みに時間をかけない）
   for (const f of images) {
-    if (!f.path.startsWith('images/boxes/')) continue;
+    if (!f.path.startsWith('images/boxes/') && !f.path.startsWith('images/psa10/')) continue;
     const head = new Uint8Array(await file.slice(base + f.offset, base + f.offset + 12).arrayBuffer());
     if (sniffImageType(head) !== f.type) throw new Error(`画像パックの中身が正しくありません（${String(f.path).slice(0, 40)}：画像の形式が違います）。`);
   }
@@ -343,6 +351,8 @@ async function boot() {
     rawImagePaths = { series: fullCatalog.series.map((s) => ({ package: s.package, cards: s.cards.map((c) => c.image).filter(Boolean) })) };
     await loadBoxes(); // BOXの商品データ（読めなくてもカードの機能はそのまま）
     await loadUserPhotos(); // 自分で登録したBOX写真（Ver.2.0.1・この端末の中だけ）
+    await loadPsa(); // PSA10 のカード一覧（Ver.2.1.0。読めなくてもカード・BOX の機能はそのまま）
+    psaRawImages = new Map((psaCatalog?.cards ?? []).filter((c) => c.image).map((c) => [c.id, c.image]));
     boxRawImages = new Map((boxCatalog?.boxes ?? []).filter((b) => b.image).map((b) => [b.id, b.image]));
     if (imageMode === 'import') {
       // Ver.2.0.4：公開版では、全商品に正規の画像の置き場所（images/boxes/〈商品ID〉.jpg）を決める。
@@ -352,11 +362,21 @@ async function boot() {
         b.image = b.image ?? boxImagePath(b.id);
         boxRawImages.set(b.id, b.image);
       }
+      // PSA10（Ver.2.1.0）：通常カードと同じ絵柄は通常カードの画像を共用。それ以外は images/psa10/〈ID〉.jpg
+      for (const c of psaCatalog?.cards ?? []) {
+        c.image = c.image ?? psaImagePath(c.id);
+        psaRawImages.set(c.id, c.image);
+        // 通常版参考画像：画像集に入っていれば表示（画像を足すたびにアプリを公開し直さなくてよい）
+        c.refImage = c.refImage ?? psaRefPath(c.id);
+        psaRefImages.set(c.id, c.refImage);
+      }
       // 公開版：画像は配信しない。この端末に画像パックを取り込んだときだけ、端末内の画像を表示する
       packInfo = await readPackInfo();
       if (!packInfo) stripImages();
       else await stripMissingImages();
     }
+    // 正式な画像がないときだけ、通常版参考画像を表示（「通常版参考画像」と表示する）
+    for (const c of psaCatalog?.cards ?? []) if (!c.image && c.refImage) { c.image = c.refImage; c.imageRef = true; }
   } catch (e) {
     $main.innerHTML = `<div class="panel"><h2>読み込みエラー</h2><p class="warn">${esc(e.message)}</p><p class="note">所持データは変更していません。</p></div>`;
     return;
@@ -379,9 +399,16 @@ async function boot() {
     const saved = await store.loadFeed();
     if (saved) feed = parseFeed(saved, catalog);
   } catch {}
+  try {
+    const saved = psaCatalog && (await store.loadPsaFeed());
+    if (saved) psaFeed = parsePsaFeedFull(saved);
+  } catch {}
   window.addEventListener('hashchange', route);
   route();
   registerSW();
+  refreshPsaFeed();
+  setInterval(() => { if (navigator.onLine) refreshPsaFeed(); }, 60 * 60 * 1000);
+  window.addEventListener('online', () => refreshPsaFeed());
   // 最新相場の確認：起動時と、開いている間は1時間ごと（公開の相場データの更新は1時間ごとより速くならない）
   refreshFeed();
   setInterval(() => { if (navigator.onLine) refreshFeed(); }, 60 * 60 * 1000);
@@ -590,6 +617,7 @@ function route() {
   if (isSettingsPage(h) && !isSettingsPage(prevHash.replace(/^#/, '') || '/')) settingsReturn = { hash: prevHash, y: prevY };
   const restoreY = !isSettingsPage(h) && isSettingsPage(prevHash.replace(/^#/, '') || '/') && settingsReturn && settingsReturn.hash === curHash ? settingsReturn.y : null;
   boxDraw = null;
+  psaDraw = null;
   document.getElementById('gear')?.removeAttribute('aria-current');
   routeTo(h);
   if (restoreY !== null) { window.scrollTo(0, restoreY); requestAnimationFrame(() => window.scrollTo(0, restoreY)); }
@@ -608,6 +636,7 @@ function routeTo(h) {
   const hm = h.match(/^\/history(?:\/([\w-]+))?$/);
   const bm = h.match(/^\/boxes(?:\/history(?:\/([\w-]+))?)?$/);
   const zm = h.match(/^\/zukan(?:\/([^/?]+))?$/);
+  const pm = h.match(/^\/psa10(?:\/history(?:\/([\w-]+))?)?$/);
   const code = m ? decodeURIComponent(m[1]) : null;
   if (m && (code === ALL || catalog.series.some((s) => s.code === code))) {
     if (m[2] !== undefined) filters[code] = { own: 'all', rarity: decodeURIComponent(m[2]), q: '', sort: filters[code]?.sort ?? 'number' };
@@ -624,6 +653,9 @@ function routeTo(h) {
   } else if (bm) {
     if (h === '/boxes') renderBoxes(); else if (bm[1]) renderBoxHistoryDetail(bm[1]); else renderBoxHistory();
     document.querySelector('.tabbar a[data-tab="boxes"]').setAttribute('aria-current', 'page');
+  } else if (pm) {
+    if (h === '/psa10') renderPsa(); else if (pm[1]) renderPsaHistoryDetail(pm[1]); else renderPsaHistory();
+    document.querySelector('.tabbar a[data-tab="psa10"]').setAttribute('aria-current', 'page');
   } else if (h === '/session') {
     renderSessionPage();
     document.querySelector('.tabbar a[data-tab="home"]').setAttribute('aria-current', 'page');
@@ -811,6 +843,12 @@ document.addEventListener('error', (e) => {
   if (img.dataset.pkg) {
     const s = catalog?.series.find((x) => x.code === img.dataset.pkg);
     if (s) img.outerHTML = pkgFaceHtml(s);
+    return;
+  }
+  if (img.dataset.pfallback === '1') {
+    const id = img.closest('[data-pid]')?.dataset.pid ?? $viewer.dataset.id;
+    const c = id && psaCatalog?.byId.get(id);
+    if (c) img.outerHTML = psaFaceHtml(c, !!img.closest('.vimgwrap'));
     return;
   }
   if (img.dataset.bfallback === '1') { img.outerHTML = '<span class="bnoimg"><b>画像未取得</b></span>'; return; }
@@ -1204,9 +1242,9 @@ function countDialog(c, opt = null) {
   const unit = opt?.unit ?? '枚';
   return new Promise((resolve) => {
     const dlg = document.createElement('dialog');
-    dlg.innerHTML = `<form method="dialog" class="dlg" novalidate><h2>${opt ? '所持箱数を入力' : '所持枚数を入力'}</h2>
+    dlg.innerHTML = `<form method="dialog" class="dlg" novalidate><h2>${unit === '箱' ? '所持箱数を入力' : '所持枚数を入力'}</h2>
       <p class="note">${opt ? esc(c.name) : `${esc(numLabel(c))} ${esc(c.name)}（${esc(c.rarity)}）`}</p>
-      <label class="countin"><input type="text" id="countinput" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="5" value="${opt ? opt.current : countOf(state, c.id)}" aria-label="${opt ? '所持箱数' : '所持枚数'}"> ${unit}</label>
+      <label class="countin"><input type="text" id="countinput" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="5" value="${opt ? opt.current : countOf(state, c.id)}" aria-label="${unit === '箱' ? '所持箱数' : '所持枚数'}"> ${unit}</label>
       <p class="warn hidden" id="counterr" role="alert"></p>
       <p class="note">0〜${MAX_COUNT} の整数（0${unit}で未所持）</p>
       <div class="btns"><button class="btn" value="cancel">キャンセル</button><button class="btn primary" value="ok">決定</button></div></form>`;
@@ -1372,6 +1410,7 @@ function viewerAspect(c, full) {
 let viewerFull = false;
 function drawViewer(id, full = false) {
   if (viewerMode === 'box') { drawBoxViewer(id, full); return; }
+  if (viewerMode === 'psa') { drawPsaViewer(id, full); return; }
   viewerFull = full;
   const c = fullCatalog.byId.get(id);
   const series = fullCatalog.series.find((s) => s.code === c.series);
@@ -1403,6 +1442,7 @@ function drawViewer(id, full = false) {
 $viewer.addEventListener('click', (e) => {
   if (e.target === $viewer || e.target.classList?.contains('vbody')) { $viewer.close(); return; } // 背景（カードの外側）のタップで閉じる
   const id = $viewer.dataset.id;
+  if (e.target.closest('button[data-pact]') || e.target.closest('[data-v=pwant]')) return; // PSA10（別の処理）
   const bq = e.target.closest('button[data-bact]');
   if (bq) { boxCountAction(id, bq.dataset.bact); return; }
   const q = e.target.closest('button[data-act]');
@@ -1479,7 +1519,8 @@ function chartHtml(hist, period) {
 /** 自分で確認した買取価格を記録する（推測では入力しない：お店で確認した1枚あたりの買取価格） */
 function recordPrice(id) {
   const isBox = BOX_ID_RE.test(id);
-  const c = isBox ? boxCatalog.byId.get(id) : catalog.byId.get(id);
+  const isPsa = PSA_ID_RE.test(id);
+  const c = isBox ? boxCatalog.byId.get(id) : isPsa ? psaCatalog.byId.get(id) : catalog.byId.get(id);
   let lastSrc = '';
   try { lastSrc = localStorage.getItem('pcc-last-price-src') ?? ''; } catch {}
   const now = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -1487,7 +1528,7 @@ function recordPrice(id) {
   return new Promise((resolve) => {
     const dlg = document.createElement('dialog');
     dlg.innerHTML = `<form method="dialog" class="dlg" novalidate><h2>買取価格を記録</h2>
-      <p class="note">${isBox ? `${esc(c.name)}（シュリンク付き未開封BOX）` : `${esc(numLabel(c))} ${esc(c.name)}（${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}）`}</p>
+      <p class="note">${isBox ? `${esc(c.name)}（シュリンク付き未開封BOX）` : isPsa ? `PSA10（グレード10の鑑定品）${esc(c.numberLabel)} ${esc(c.name)}${c.variant ? `・${esc(c.variant)}` : ''}` : `${esc(numLabel(c))} ${esc(c.name)}（${esc(c.rarity)}${c.variant ? `・${esc(c.variant)}` : ''}）`}</p>
       <label class="fld">${isBox ? '1箱あたりの買取価格（円）' : '1枚あたりの買取価格（円）'}<input type="text" id="pp" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="例 1800"></label>
       <label class="fld">取得元（お店・サイトの名前）<input type="text" id="ps" maxlength="40" autocomplete="off" list="pslist" value="${esc(lastSrc)}" placeholder="例 カードラッシュ"></label>
       <datalist id="pslist">${srcs.map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
@@ -1509,6 +1550,7 @@ function recordPrice(id) {
       if (at > Date.now() + 5 * 60000) return fail('未来の日時は記録できません。', $t);
       try {
         if (isBox) setBoxes(addPrice(B(), id, { p, at: new Date(at).toISOString(), src }));
+        else if (isPsa) setPsa(addPrice(P(), id, { p, at: new Date(at).toISOString(), src }));
         else state = addPrice(state, id, { p, at: new Date(at).toISOString(), src });
       } catch (err) {
         return fail(err.message, $p);
@@ -1530,6 +1572,7 @@ async function deletePrice(id, at, src) {
   const ok = await confirmDialog({ title: 'この記録を削除しますか？', body: `<p>${esc(dt(at))}・${esc(src)} の買取価格の記録を削除します。</p>`, ok: '削除する', danger: true });
   if (!ok) return;
   if (BOX_ID_RE.test(id)) setBoxes(removePrice(B(), id, at, src));
+  else if (PSA_ID_RE.test(id)) setPsa(removePrice(P(), id, at, src));
   else state = removePrice(state, id, at, src);
   persist();
   afterPriceChange(id);
@@ -1537,6 +1580,7 @@ async function deletePrice(id, at, src) {
 
 function afterPriceChange(id) {
   if (BOX_ID_RE.test(id)) { updateBoxCell(id); updateBoxHead(); if ($viewer.open) drawViewer(id, viewerFull); return; }
+  if (PSA_ID_RE.test(id)) { updatePsaCell(id); updatePsaHead(); if ($viewer.open) drawViewer(id, viewerFull); return; }
   updateCell(id);
   updateListHead();
   if ($viewer.open) drawViewer(id, viewerFull);
@@ -1634,6 +1678,7 @@ function renderSettings() {
       <p class="note">図鑑の画像パック（例：ポケモンカード図鑑_M1L_メガブレイブ.pccpack）も、上の「画像をまとめて取り込む」から取り込めます。必要なシリーズだけ取り込めます。</p>
       ${zukanImageTableHtml()}
     </section>
+    ${psaSettingsHtml()}
     ${boxSettingsHtml()}
     <section class="panel">
       <h2>カード登録履歴</h2>
@@ -1840,6 +1885,7 @@ async function doImport(e) {
       <p>買取価格の記録：${parsed.prices ? `<b data-test="bkprices">${parsed.priceCount}</b> 件（この端末の記録と置き換えます）` : 'なし（この端末の記録はそのまま残します）'}</p>
       <p>カード登録履歴：${parsed.history ? `<b data-test="bkhistory">${parsed.history.length}</b> 件（この端末の履歴と置き換えます）` : 'なし（この端末の履歴はそのまま残します）'}${parsed.session ? '・登録途中の状態あり' : ''}</p>
       <p>BOXコレクション：${parsed.boxes ? `<b data-test="bkboxes">${Object.keys(parsed.boxes.counts).length}</b> 種類・計 ${Object.values(parsed.boxes.counts).reduce((a, n) => a + n, 0)} 箱・BOX登録履歴 ${parsed.boxes.history.length} 件（この端末のBOXデータと置き換えます）` : 'なし（この端末のBOXデータはそのまま残します）'}</p>
+      <p>PSA10コレクション：${parsed.psa10 ? `<b data-test="bkpsa">${Object.keys(parsed.psa10.counts).length}</b> 種類・計 ${Object.values(parsed.psa10.counts).reduce((a, n) => a + n, 0)} 枚・ほしいカード ${Object.keys(parsed.psa10.wants).length} 種類・PSA10登録履歴 ${parsed.psa10.history.length} 件（この端末のPSA10データと置き換えます）` : 'なし（この端末のPSA10データはそのまま残します）'}</p>
       <p class="note">自分で登録したBOX写真はバックアップに含まれません（この端末の写真はそのまま残ります）。</p>
       <p>ほしいカード：${parsed.wants ? `<b data-test="bkwants">${Object.keys(parsed.wants).length}</b> 種類（この端末の登録と置き換えます）${parsed.wantsSkipped ? `<br><small>図鑑にないカード・正しくない記録 ${parsed.wantsSkipped} 件は読み込みません</small>` : ''}` : 'なし（この端末の登録はそのまま残します）'}</p>
       <p class="warn">現在の所持データ（${cur.owned} 種類・計 ${cur.copies} 枚）は、このバックアップの内容に置き換わります。</p>`,
@@ -1849,7 +1895,7 @@ async function doImport(e) {
   if (!ok) return;
   await store.keepHistory(state, 'restore');
   // 登録履歴は、バックアップにあれば置き換え、なければこの端末の履歴を残す。登録途中の状態はバックアップのもの（なければ新しく始める）
-  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, collectionAdds: parsed.collectionAdds ?? state.collectionAdds ?? [], wants: parsed.wants ?? state.wants ?? {}, boxes: parsed.boxes ?? state.boxes ?? emptyBoxes(), updatedAt: state.updatedAt };
+  state = { ...parsed.state, prices: parsed.prices ?? state.prices ?? {}, history: parsed.history ?? state.history ?? [], session: parsed.session ?? null, collectionAdds: parsed.collectionAdds ?? state.collectionAdds ?? [], wants: parsed.wants ?? state.wants ?? {}, boxes: parsed.boxes ?? state.boxes ?? emptyBoxes(), psa10: parsed.psa10 ?? state.psa10 ?? emptyPsa(), updatedAt: state.updatedAt };
   // ほしいカード：旧形式（記録なし）ならこの端末の星を残す。所持済みのカードの星もそのまま（所持枚数とは独立）
   refreshCatalog();
   await persist();
@@ -2318,13 +2364,15 @@ function boxSummaryHtml() {
 function totalAssetsHtml() {
   const card = valueStats(state, feed, allCards(catalog));
   const box = boxCatalog ? boxStats(B(), null, boxCatalog.boxes) : { value: 0, pricedTypes: 0, partial: false };
-  const t = totalAssets(card, box);
+  const psa = psaCatalog ? psaStats(P(), psaFeed, psaCatalog.cards) : null;
+  const t = totalAssets(card, box, psa);
   const v = (ok, n) => (ok ? yen(n) : '－');
   return `<section class="panel tassets" data-test="tassets" aria-label="カード・BOXの総参考資産額">
     <div class="tarow"><span>カード参考資産額</span><b data-test="ta-card">${v(card.ownedPriced > 0, t.card)}</b></div>
     <div class="tarow"><span>BOX参考資産額</span><b data-test="ta-box">${v(box.pricedTypes > 0, t.box)}</b></div>
-    <div class="tarow total"><span>カード・BOX総参考資産額</span><b data-test="ta-total">${v(t.any, t.total)}</b></div>
-    ${t.partial ? '<p class="note" data-test="ta-partial">買取相場を取得できたカード・BOXだけの合計です（価格未取得のものは含みません）。</p>' : ''}
+    ${psa ? `<div class="tarow"><span>PSA10参考資産額</span><b data-test="ta-psa">${v(psa.pricedTypes > 0, t.psa)}</b></div>` : ''}
+    <div class="tarow total"><span>${psa ? 'カード・PSA10・BOX総参考資産額' : 'カード・BOX総参考資産額'}</span><b data-test="ta-total">${v(t.any, t.total)}</b></div>
+    ${t.partial ? `<p class="note" data-test="ta-partial">買取相場を取得できたカード・${psa ? 'PSA10・' : ''}BOXだけの合計です（価格未取得のものは含みません）。</p>` : ''}
   </section>`;
 }
 
@@ -2682,6 +2730,458 @@ async function fillUserPhotoSize() {
   el.textContent = `${(bytes / 1024 / 1024).toFixed(1)}MB`;
 }
 
+// ---------- PSA10コレクション（Ver.2.1.0） ----------
+// 通常カードとは別の管理（所持枚数・ほしいカード・手動の買取価格・登録履歴は state.psa10）。
+// 価格はタシカネの PSA10 買取価格（1店舗の価格。市場平均ではない）。暗号化した data/psa10-prices.enc を、通常カードと同じ合言葉で復号する
+
+let psaCatalog = null;
+let psaError = '';
+let psaFeed = null;
+let psaFeedStatus = { state: 'idle', msg: '', checkedAt: null };
+const PSA_ENC_URL = 'data/psa10-prices.enc';
+/** PSA10 一覧の条件（画面を離れても保持） */
+const pf = { own: 'all', era: '', rarity: '', kind: '', band: '', q: '', sort: 'series' };
+const PSORTS = [['series', 'シリーズ順'], ['high', '買取価格が高い順'], ['low', '買取価格が安い順'], ['up', '値上がり額が大きい順'], ['down', '値下がり額が大きい順'], ['change', '変動率が大きい順'], ['count', '所持枚数が多い順'], ['value', '評価額が高い順']];
+const PKINDS = [['rare', '高レア'], ['promo', 'プロモ'], ['old', '旧シリーズ'], ['variant', '加工違い'], ['special', '記念・特別商品'], ['error', 'エラー']];
+const PSA_PAGE = 90; // 一度に表示する枚数（約3,700件を一度に描かない）
+let psaShown = PSA_PAGE;
+let psaDraw = null;
+let psaRawImages = new Map();
+let psaRefImages = new Map(); // 通常版参考画像の置き場所（承認④）
+const P = () => state.psa10 ?? emptyPsa();
+function setPsa(sub) {
+  state = { ...state, psa10: { counts: sub.counts ?? {}, prices: sub.prices ?? {}, wants: sub.wants ?? {}, session: sub.session ?? null, history: sub.history ?? [] } };
+}
+const psaEraName = (code) => psaCatalog?.series.find((s) => s.code === code)?.name ?? code;
+const psaPrice = (id) => priceInfo(P(), psaFeed, id);
+const isPsaFeedRec = (r) => !!psaFeed && r?.src === psaFeed.source;
+
+async function loadPsa() {
+  try {
+    const r = await fetch('data/psa10.json', { cache: 'no-cache' });
+    if (!r.ok) throw new Error(`PSA10データを読み込めませんでした（${r.status}）`);
+    psaCatalog = preparePsa(await r.json());
+  } catch (e) {
+    psaError = e.message || 'PSA10データを読み込めませんでした';
+  }
+}
+
+/**
+ * 最後に取得した価格から、まだ価格が変わっていないカードの「今回の確認」を足す（取得元は変わったときだけ記録するため）。
+ * 足すのは取得元の今回の一覧に載っていたカードだけ（載っていないカードの価格は作らない）
+ */
+function expandPsaFeed(f) {
+  if (!f?.current) return f;
+  const cur = new Set(f.current);
+  const cards = {};
+  for (const [id, list] of Object.entries(f.cards)) {
+    const last = list[list.length - 1];
+    cards[id] = cur.has(id) && last && Date.parse(last.at) < Date.parse(f.fetchedAt) ? [...list, { ...last, at: f.fetchedAt, seen: true }] : list;
+  }
+  return { ...f, cards };
+}
+
+function parsePsaFeedFull(raw) {
+  const f = parsePsaFeed(raw, psaCatalog);
+  f.current = Array.isArray(raw.current) ? raw.current.filter((id) => psaCatalog.byId.has(id)) : null;
+  return expandPsaFeed(f);
+}
+
+/** PSA10 の価格データを取りに行く（失敗しても前回の価格は消さない。古いデータは使わない） */
+async function refreshPsaFeed(manual = false) {
+  if (!psaCatalog || psaFeedStatus.state === 'loading') return;
+  psaFeedStatus = { state: 'loading', msg: '確認中…', checkedAt: null };
+  drawPsaFeedState();
+  let next;
+  try {
+    if (!navigator.onLine) throw new Error('オフラインのため取得できません');
+    const key = await store.loadPriceKey();
+    if (!key) next = { state: 'none', msg: '自動更新の合言葉がこの端末に設定されていません', checkedAt: new Date().toISOString() };
+    else {
+      const r = await fetch(`${PSA_ENC_URL}?t=${Date.now()}`, { cache: 'no-store' });
+      if (r.status === 404) next = { state: 'none', msg: 'PSA10の価格データがまだありません', checkedAt: new Date().toISOString() };
+      else if (!r.ok) throw new Error(`PSA10の価格データを取得できませんでした（${r.status}）`);
+      else {
+        const raw = await decryptFeed(await r.json(), key);
+        const f = parsePsaFeedFull(raw);
+        if (!psaFeed || f.fetchedAt > psaFeed.fetchedAt || (f.fetchedAt === psaFeed.fetchedAt && (f.checkedAt ?? '') > (psaFeed.checkedAt ?? ''))) {
+          psaFeed = f;
+          await store.savePsaFeed(raw);
+          redrawPsa();
+        }
+        next = { state: 'ok', msg: '', checkedAt: new Date().toISOString() };
+      }
+    }
+  } catch (e) {
+    next = { state: 'error', msg: e?.message ?? '取得できませんでした', checkedAt: new Date().toISOString() };
+  }
+  psaFeedStatus = next;
+  drawPsaFeedState();
+  if (manual) {
+    if (next.state === 'ok') toast(`PSA10の買取価格を確認しました（${psaFeed?.source ?? ''}）`);
+    else toast(`${next.msg}（前回の価格はそのまま表示します）`, next.state === 'error');
+  }
+}
+
+function psaFeedStateHtml() {
+  const f = psaFeed;
+  const last = f
+    ? `<span class="ok" data-test="psa-feedok">✓ ${esc(f.source)}・${esc(dt(f.fetchedAt))} 取得${f.sourceUpdated ? `（取得元の最終更新 ${esc(f.sourceUpdated)}）` : ''}・${fmt(Object.keys(f.cards).length)} 種類</span>${f.disabled ? `<br><span class="warnline" data-test="psa-disabled">自動取得を停止中：${esc(f.disabledReason ?? '')}</span>` : ''}`
+    : 'PSA10の買取価格データ：なし';
+  const s = psaFeedStatus;
+  const st = s.state === 'loading' ? '<br>確認中…' : s.state === 'error' ? `<br><span class="warnline">${esc(s.msg)}。${f ? '前回取得した価格をそのまま表示しています。' : ''}</span>` : s.state === 'none' ? `<br>${esc(s.msg)}` : s.checkedAt ? `<br>${esc(dt(s.checkedAt))} に確認` : '';
+  return last + st;
+}
+function drawPsaFeedState() {
+  const el = document.getElementById('psastate');
+  if (el) el.innerHTML = psaFeedStateHtml();
+  const b = document.getElementById('psafetch');
+  if (b) b.disabled = psaFeedStatus.state === 'loading';
+}
+
+/** 価格の種類のしるし：最低保証額と同じ価格・強化買取 */
+function psaKindHtml(pi) {
+  if (!pi || !isPsaFeedRec(pi) || !pi.k) return '';
+  return `${pi.k.includes('g') ? '<span class="pk pk-g" data-test="pk-g" title="タシカネの最低保証額と同じ価格（相場ではない可能性があります）">最低保証額</span>' : ''}${pi.k.includes('b') ? '<span class="pk pk-b" data-test="pk-b" title="タシカネの強化買取（期間・数量限定の上乗せ）">強化買取</span>' : ''}`;
+}
+
+function psaImgHtml(c, big = false) {
+  if (c.image) return `<img src="${esc(c.image)}" alt="${esc(c.name)}" decoding="async" data-pfallback="1"${big ? '' : ' loading="lazy"'}>${c.imageRef ? '<span class="pref" data-test="pref">通常版参考画像</span>' : ''}`;
+  return psaFaceHtml(c, big);
+}
+function psaFaceHtml(c, big = false) {
+  return `<span class="face face-${rarityGroup(c.rarity)}${big ? ' big' : ''}" data-test="pnoimg">
+    <span class="fnum">${esc(c.numberLabel)}</span><span class="fname">${esc(c.name)}</span>${c.variant ? `<span class="fvar">${esc(c.variant)}</span>` : ''}
+    <span class="frar">${esc(c.rarity === 'なし' ? 'レアリティ表記なし' : c.rarity)}</span><span class="fflag">画像未取得</span></span>`;
+}
+
+function psaQtyHtml(c, cls = 'qty') {
+  const n = countOf(P(), c.id);
+  const label = `PSA10 ${c.numberLabel} ${c.name}`;
+  return `<div class="${cls}${n ? ' on' : ''}" role="group" aria-label="${esc(label)} の所持枚数">
+    <button type="button" class="qbtn" data-pact="dec" aria-label="${esc(label)} を1枚減らす"${n === 0 ? ' disabled' : ''}>－</button>
+    <button type="button" class="qnum" data-pact="edit" aria-label="所持枚数 ${n}枚（タップで数字を入力）"><b>${n}</b>枚</button>
+    <button type="button" class="qbtn" data-pact="inc" aria-label="${esc(label)} を1枚増やす"${n >= MAX_COUNT ? ' disabled' : ''}>＋</button>
+  </div>`;
+}
+function psaStarHtml(c) {
+  const on = isWanted(P(), c.id);
+  return `<button type="button" class="wstar${on ? ' on' : ''}" data-pact="want" data-pwant="${esc(c.id)}" aria-pressed="${on}" aria-label="PSA10 ${esc(c.name)} を${on ? 'ほしいカードから外す' : 'ほしいカードに登録'}">${starSvg(on)}</button>`;
+}
+function psaPriceHtml(c) {
+  const pi = psaPrice(c.id);
+  return `<div class="pr${pi ? '' : ' nop'}" data-test="pprice"><span class="pl">${pi && !isPsaFeedRec(pi) ? '買取価格（自分で記録）' : 'タシカネ買取'}</span>
+    <b class="pv">${pi ? yen(pi.p) : '価格未取得'}</b>${pi ? changeHtml(pi) : ''}${psaKindHtml(pi)}</div>`;
+}
+function psaEvalHtml(c) {
+  const pi = psaPrice(c.id);
+  return `<div class="ev" data-test="peval">評価額 <b>${pi ? yen(countOf(P(), c.id) * pi.p) : '－'}</b></div>`;
+}
+function psaDeltaHtml(c) {
+  const d = sessionDelta(P(), c.id);
+  return `<div class="sdelta${d > 0 ? ' plus' : d < 0 ? ' minus' : ''}" data-test="pdelta">${d ? `今回 ${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}枚` : ''}</div>`;
+}
+function psaCellHtml(c) {
+  const n = countOf(P(), c.id);
+  return `<div class="cell pcell${n ? ' owned' : ''}${isWanted(P(), c.id) ? ' want' : ''}" data-pid="${esc(c.id)}">
+    <button type="button" class="zoom" data-pact="zoom" aria-label="PSA10 ${esc(c.numberLabel)} ${esc(c.name)} を拡大表示"><div class="img">${psaImgHtml(c)}</div></button>
+    <span class="wslot">${psaStarHtml(c)}</span>
+    ${psaPriceHtml(c)}
+    <div class="meta"><span>${esc(c.numberLabel)}</span><span class="rar">${esc(c.rarity === 'なし' ? '' : c.rarity)}</span></div>
+    <div class="cname" title="${esc(c.title)}">${esc(c.name)}${c.variant ? `<small class="pvar">${esc(c.variant)}</small>` : ''}</div>
+    ${psaQtyHtml(c)}
+    ${psaDeltaHtml(c)}
+    ${psaEvalHtml(c)}
+  </div>`;
+}
+function updatePsaCell(id) {
+  const el = $main.querySelector(`.pcell[data-pid="${CSS.escape(id)}"]`);
+  const c = psaCatalog?.byId.get(id);
+  if (!el || !c) return;
+  el.classList.toggle('owned', countOf(P(), id) > 0);
+  el.classList.toggle('want', isWanted(P(), id));
+  el.querySelector('.wslot').innerHTML = psaStarHtml(c);
+  el.querySelector('.qty').outerHTML = psaQtyHtml(c);
+  el.querySelector('.sdelta').outerHTML = psaDeltaHtml(c);
+  el.querySelector('.pr').outerHTML = psaPriceHtml(c);
+  el.querySelector('.ev').outerHTML = psaEvalHtml(c);
+}
+
+function psaSummaryHtml() {
+  const st = psaStats(P(), psaFeed, psaCatalog.cards);
+  return `<section class="panel bsum" data-test="psum" aria-label="PSA10の集計">
+    <div class="bstats">
+      <div><b data-test="p-types">${fmt(st.owned)}</b><span>所持種類</span></div>
+      <div><b data-test="p-copies">${fmt(st.copies)}</b><span>総所持枚数</span></div>
+      <div><b data-test="p-value">${st.pricedTypes ? yen(st.value) : '－'}</b><span>PSA10参考資産額</span></div>
+    </div>
+    <p class="note" data-test="p-valuenote">評価額を計算できた所持カード <b>${st.pricedTypes}</b> 種類／買取価格未取得の所持カード <b>${st.unpricedTypes}</b> 種類・${fmt(st.unpricedCopies)} 枚${st.partial ? '（未取得のカードは0円にせず、参考資産額に含めていません）' : ''}</p>
+    <p class="note" data-test="p-source">${psaFeed ? `買取価格：<b>${esc(psaFeed.source)}</b>（1店舗の買取価格。市場平均ではありません）・${esc(dt(psaFeed.fetchedAt))} 取得${psaFeed.sourceUpdated ? `・取得元の最終更新 ${esc(psaFeed.sourceUpdated)}` : ''}・価格あり ${fmt(st.priced)} / ${fmt(st.total)} 種類` : '買取価格：未取得（設定画面の「PSA10の買取価格」で確認できます。自分で確認した価格は拡大画面で記録できます）'}</p>
+  </section>`;
+}
+
+function psaSessionBarHtml() {
+  const st = sessionStats(P());
+  if (!st.changedTypes) return '';
+  return `<section class="sbar" data-test="psbar" aria-label="PSA10の今回の登録">
+    <div class="sbt">PSA10の今回の登録<small>${esc(dtShort(st.startedAt))} から</small></div>
+    <div class="sbn"><span>追加 <b data-k="types">${fmt(st.addedTypes)}</b> 種類</span><span class="plus">＋<b data-k="added">${fmt(st.added)}</b> 枚</span>${st.removed ? `<span class="minus">減少 <b data-k="removed">${fmt(st.removed)}</b> 枚</span>` : ''}</div>
+    <div class="sbbtns"><a class="btn" href="#/psa10/history">PSA10登録履歴</a><button type="button" class="btn" data-psb="end" data-test="psb-end">今回の登録を終了する</button></div>
+  </section>`;
+}
+
+function updatePsaHead() {
+  const s = $main.querySelector('[data-test=psum]');
+  if (s) s.outerHTML = psaSummaryHtml();
+  const t = $main.querySelector('[data-test=tassets]');
+  if (t) t.outerHTML = totalAssetsHtml();
+  const w = $main.querySelector('#psbarwrap');
+  if (w) w.innerHTML = psaSessionBarHtml();
+}
+
+function redrawPsa() {
+  if ($main.querySelector('#pgrid')) { for (const el of $main.querySelectorAll('.pcell[data-pid]')) updatePsaCell(el.dataset.pid); updatePsaHead(); }
+  else if ($main.querySelector('[data-test=tassets]')) { const t = $main.querySelector('[data-test=tassets]'); t.outerHTML = totalAssetsHtml(); }
+  if ($viewer.open && viewerMode === 'psa') drawViewer($viewer.dataset.id, viewerFull);
+  drawPsaFeedState();
+}
+
+function renderPsa() {
+  $title.textContent = 'PSA10コレクション';
+  $back.classList.add('hidden');
+  if (!psaCatalog) {
+    psaDraw = null;
+    $main.innerHTML = `<section class="panel"><h2>PSA10データを読み込めません</h2><p class="warn">${esc(psaError)}</p><p class="note">カード・BOXのデータと所持枚数は変更していません。</p></section>`;
+    return;
+  }
+  const rarities = raritiesOf(psaCatalog.cards, psaCatalog.rarityOrder);
+  $main.innerHTML = `
+    ${psaSummaryHtml()}
+    ${totalAssetsHtml()}
+    <div id="psbarwrap">${psaSessionBarHtml()}</div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="表示するカード">
+        ${[['all', 'すべて'], ['owned', '所持済み'], ['missing', '未所持'], ['wanted', 'ほしい']].map(([v, l]) => `<button type="button" data-pown="${v}" aria-pressed="${pf.own === v}">${v === 'wanted' ? `${starSvg(true, 14)} ` : ''}${l}</button>`).join('')}
+      </div>
+      <div class="row2">
+        <select id="pera" aria-label="シリーズで絞り込み"><option value="">全シリーズ</option>${psaCatalog.series.map((s) => `<option value="${esc(s.code)}"${pf.era === s.code ? ' selected' : ''}>${esc(s.name)}（${s.cards.length}）</option>`).join('')}</select>
+        <select id="prar" aria-label="レアリティで絞り込み"><option value="">全レアリティ</option>${rarities.map((r) => `<option value="${esc(r)}"${pf.rarity === r ? ' selected' : ''}>${esc(rarityLabel(r))}</option>`).join('')}</select>
+      </div>
+      <div class="row2">
+        <select id="pband" aria-label="価格帯で絞り込み"><option value="">全価格帯</option>${PSA_BANDS.map(([v, l]) => `<option value="${v}"${pf.band === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+        <select id="pkind" aria-label="種類で絞り込み"><option value="">全種類</option>${PKINDS.map(([v, l]) => `<option value="${v}"${pf.kind === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+      </div>
+      <div class="row2">
+        <select id="psort" aria-label="並べ替え">${PSORTS.map(([v, l]) => `<option value="${v}"${pf.sort === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+        <input id="pq" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="名前・番号・商品名" aria-label="名前・番号・商品名で検索" value="${esc(pf.q)}">
+      </div>
+    </div>
+    <p class="resultinfo" id="pinfo"></p>
+    <div class="grid" id="pgrid"></div>
+    <div class="btns pmore hidden" id="pmorewrap"><button type="button" class="btn" id="pmore" data-test="pmore">さらに表示</button></div>
+    <p class="note histlink"><a href="#/psa10/history" data-test="phistlink">PSA10登録履歴 ›</a></p>
+    <p class="note">PSA10コレクションは、PSA鑑定でグレード10のカードの所持枚数を、通常カードとは別に管理します。掲載カードは${esc(psaCatalog.source)}（${esc(dd(psaCatalog.checkedAt))} 確認）に載っている日本語版のカードです。買取価格は<b>タシカネの買取価格</b>で、市場平均ではありません。「最低保証額」は同店の最低保証と同じ価格（相場ではない可能性）、「強化買取」は期間・数量限定の上乗せ価格です。</p>`;
+  const $grid = $main.querySelector('#pgrid');
+  let list = [];
+  const paint = () => {
+    $grid.innerHTML = list.length ? list.slice(0, psaShown).map(psaCellHtml).join('') : '<p class="empty">該当するカードはありません</p>';
+    const rest = list.length - Math.min(psaShown, list.length);
+    const w = $main.querySelector('#pmorewrap');
+    w.classList.toggle('hidden', rest <= 0);
+    $main.querySelector('#pmore').textContent = `さらに表示（残り ${fmt(rest)} 件）`;
+  };
+  const draw = (keep = false) => {
+    list = sortPsa(filterPsa(psaCatalog.cards, P(), psaFeed, pf), P(), psaFeed, pf.sort);
+    viewerList = list.map((c) => c.id);
+    if (!keep) psaShown = PSA_PAGE;
+    $main.querySelector('#pinfo').textContent = `${fmt(list.length)} 件が該当（全 ${fmt(psaCatalog.cards.length)} 件）`;
+    paint();
+  };
+  draw(true);
+  psaDraw = draw;
+  $main.querySelector('#pmore').addEventListener('click', () => { psaShown += PSA_PAGE * 2; paint(); });
+  $main.querySelectorAll('[data-pown]').forEach((b) => b.addEventListener('click', () => {
+    pf.own = b.dataset.pown;
+    $main.querySelectorAll('[data-pown]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    draw();
+  }));
+  for (const [sel, k] of [['#pera', 'era'], ['#prar', 'rarity'], ['#pband', 'band'], ['#pkind', 'kind'], ['#psort', 'sort']]) $main.querySelector(sel).addEventListener('change', (e) => { pf[k] = e.target.value; draw(); });
+  $main.querySelector('#pq').addEventListener('input', (e) => { pf.q = e.target.value; draw(); });
+  $grid.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-pact]');
+    if (!btn) return;
+    const id = btn.closest('.pcell').dataset.pid;
+    if (btn.dataset.pact === 'zoom') openViewer(id, 'psa');
+    else if (btn.dataset.pact === 'want') togglePsaWant(id);
+    else psaCountAction(id, btn.dataset.pact);
+  });
+}
+$main.addEventListener('click', (e) => { if (e.target.closest('[data-psb=end]')) { e.preventDefault(); endPsaFlow(); } });
+
+async function psaCountAction(id, act) {
+  const n = countOf(P(), id);
+  if (act === 'inc') applyPsaCount(id, Math.min(MAX_COUNT, n + 1));
+  else if (act === 'dec') applyPsaCount(id, Math.max(0, n - 1));
+  else if (act === 'edit') {
+    const c = psaCatalog.byId.get(id);
+    const v = await countDialog({ ...c, name: `PSA10 ${c.name}` }, { unit: '枚', current: n });
+    if (v !== null) applyPsaCount(id, v);
+  }
+}
+
+function applyPsaCount(id, n) {
+  if (n === countOf(P(), id)) return;
+  try {
+    const cur = P();
+    setPsa(withSession(cur, setCount(cur, id, n))); // PSA10 の今回の登録（カード・BOX の登録とは別）
+  } catch (err) {
+    toast(err.message, true);
+    return;
+  }
+  updatePsaCell(id);
+  updatePsaHead();
+  if ($viewer.open && $viewer.dataset.id === id) drawViewer(id, viewerFull);
+  persist();
+}
+
+function togglePsaWant(id) {
+  const on = !isWanted(P(), id);
+  try { setPsa(setWant(P(), id, on)); } catch (err) { toast(err.message, true); return; }
+  persist();
+  updatePsaCell(id);
+  if ($viewer.open && $viewer.dataset.id === id) drawViewer(id, viewerFull);
+  toast(on ? 'PSA10のほしいカードに登録しました' : 'PSA10のほしいカードから外しました');
+}
+
+async function endPsaFlow() {
+  const st = sessionStats(P());
+  const items = sessionItems(P(), psaCatalog);
+  const ok = await confirmDialog({
+    title: 'PSA10の今回の登録を終了しますか？',
+    body: items.length
+      ? `<p data-test="pend-sum">追加 <b>${fmt(st.addedTypes)}</b> 種類・<b class="plus">＋${fmt(st.added)}</b> 枚${st.removed ? `・減少 <b class="minus">${fmt(st.removed)}</b> 枚` : ''}</p><p class="note">この内容を「PSA10登録履歴」に保存します（カード・BOXの登録履歴とは別）。所持枚数は変わりません。</p>`
+      : '<p>今回の登録で変わったカードはありません。履歴は作らずに終了します。</p>',
+    ok: '終了する',
+  });
+  if (!ok) return;
+  const r = endSession(P(), psaCatalog);
+  setPsa(r.state);
+  await persist();
+  toast(r.entry ? 'PSA10の今回の登録を終了し、PSA10登録履歴に保存しました' : 'PSA10の今回の登録を終了しました');
+  route();
+}
+
+function psaItemsTable(items) {
+  return `<table class="htable"><thead><tr><th>番号</th><th>カード名</th><th>前</th><th>後</th><th>増減</th></tr></thead><tbody>
+    ${items.map((x) => `<tr data-id="${esc(x.id)}"><td>${esc(psaCatalog?.byId.get(x.id)?.numberLabel ?? x.number)}</td><td>${esc(x.name || x.id)}</td><td>${x.before}</td><td>${x.after}</td><td class="${x.diff > 0 ? 'plus' : 'minus'}">${x.diff > 0 ? '＋' : '－'}${Math.abs(x.diff)}</td></tr>`).join('')}
+  </tbody></table>`;
+}
+
+function renderPsaHistory() {
+  $title.textContent = 'PSA10登録履歴';
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', '#/psa10');
+  const hist = P().history ?? [];
+  const live = psaCatalog ? sessionItems(P(), psaCatalog) : [];
+  $main.innerHTML = `<section class="panel"><p class="note">PSA10の「今回の登録を終了する」で保存した記録です（新しい順）。アプリ内で所持枚数を変えた記録で、購入日の記録ではありません。カード・BOXの登録履歴とは別に管理しています。</p></section>
+    ${live.length ? `<section class="panel" data-test="plive"><h2>登録途中（まだ終了していない登録）</h2>${psaItemsTable(live)}<div class="btns"><button type="button" class="btn" data-psb="end">今回の登録を終了する</button></div></section>` : ''}
+    ${hist.length ? `<div class="hlist" data-test="phlist">${hist.map((h) => `<a class="hitem" href="#/psa10/history/${esc(h.id)}" data-test="phitem">
+        <div class="hdate">${esc(dtFull(h.startedAt))} 〜 ${esc(dtShort(h.endedAt))}</div>
+        <div class="hsum">追加 <b>${h.addedTypes}</b> 種類・<span class="plus">＋${h.added} 枚</span>${h.removed ? ` <span class="minus">減少 ${h.removed} 枚</span>` : ''}</div>
+        <div class="hser">${h.items.slice(0, 3).map((x) => esc(x.name)).join('・')}${h.items.length > 3 ? ` ほか${h.items.length - 3}種類` : ''}</div></a>`).join('')}</div>`
+      : '<section class="panel"><p data-test="phempty">まだPSA10登録履歴はありません。所持枚数を変えたあと「今回の登録を終了する」を押すと、ここに記録されます。</p></section>'}`;
+}
+
+function renderPsaHistoryDetail(id) {
+  const h = (P().history ?? []).find((x) => x.id === id);
+  $title.textContent = 'PSA10登録の内容';
+  $back.classList.remove('hidden');
+  $back.setAttribute('href', '#/psa10/history');
+  if (!h) { $main.innerHTML = '<section class="panel"><p>この登録履歴は見つかりません。</p><p><a href="#/psa10/history">PSA10登録履歴へ ›</a></p></section>'; return; }
+  $main.innerHTML = `<section class="panel" data-test="phdetail">
+      <dl class="hmeta"><dt>登録日時</dt><dd>${esc(dtFull(h.startedAt))} 〜 ${esc(dtFull(h.endedAt))}</dd>
+      <dt>追加</dt><dd><b>${h.addedTypes}</b> 種類・<span class="plus">＋${h.added} 枚</span></dd>${h.removed ? `<dt>減少</dt><dd class="minus">${h.removed} 枚</dd>` : ''}</dl>
+      ${psaItemsTable(h.items)}
+    </section>`;
+}
+
+const PKIND_LABEL = Object.fromEntries(PKINDS);
+/** PSA10 の拡大画面（カードの拡大画面と同じ操作：左右・下スワイプ、前／次、閉じる） */
+function drawPsaViewer(id, full = false) {
+  viewerFull = full;
+  const c = psaCatalog.byId.get(id);
+  const pi = psaPrice(id);
+  const n = countOf(P(), id);
+  const d = sessionDelta(P(), id);
+  const hist = priceHistory(P(), psaFeed, id).filter((r) => !r.seen || r === priceHistory(P(), psaFeed, id).at(-1));
+  const mine = P().prices?.[id] ?? [];
+  const ar = c.image && c.imageSize?.w ? c.imageSize.w / c.imageSize.h : 63 / 88;
+  const on = isWanted(P(), id);
+  const base = c.baseId ? fullCatalog.byId.get(c.baseId) : null;
+  $viewer.innerHTML = `<div class="vbody vpsa">
+    <div class="vimgwrap" style="--ar:${ar.toFixed(5)};--vreserve:${230 + (d ? 46 : 0) + (c.variant ? 28 : 0)}px">${psaImgHtml(c, true)}</div>
+    <div class="vinfo">
+      <div class="t"><b data-test="pv-name"><span class="psatag">PSA10</span> ${esc(c.name)}</b><span>${esc(c.numberLabel)}${c.rarity !== 'なし' ? `・${esc(c.rarity)}` : ''}${c.variant ? `・${esc(c.variant)}` : ''}</span></div>
+      ${psaQtyHtml(c, 'qty vqty')}
+    </div>
+    ${d ? `<div class="vsession" data-test="pvsession"><span>登録前 <b>${fmt(n - d)}</b>枚</span><span class="${d > 0 ? 'plus' : 'minus'}">今回 <b>${d > 0 ? '＋' : '－'}${fmt(Math.abs(d))}</b>枚</span><span>現在 <b>${fmt(n)}</b>枚</span></div>` : ''}
+    <button type="button" class="btn vwant${on ? ' on' : ''}" data-v="pwant" aria-pressed="${on}" data-test="pvwant">${starSvg(on)}<span>${on ? 'ほしいカードに登録済み' : 'ほしいカードに登録'}</span></button>
+    <button type="button" class="btn vclosebar" data-v="close" data-test="vclose-top">× 閉じる</button>
+    <section class="vprice" data-test="vprice">
+      <div class="vp1"><span class="pl">${pi && !isPsaFeedRec(pi) ? '買取価格（自分で記録）' : 'タシカネのPSA10買取価格'}</span><b class="pv" data-test="vprice-value">${pi ? yen(pi.p) : '価格未取得'}</b>${pi ? changeHtml(pi, true) : ''}</div>
+      ${psaKindHtml(pi) ? `<p class="note" data-test="pv-kind">${psaKindHtml(pi)} ${pi.k.includes('g') ? 'タシカネの最低保証額と同じ価格です（相場ではない可能性があります）。' : ''}${pi.k.includes('b') ? '強化買取（期間・数量限定の上乗せ）中の価格です。' : ''}</p>` : ''}
+      ${pi ? `<p class="note" data-test="vprice-src">取得元：${esc(pi.src)}・${isPsaFeedRec(pi) ? `${esc(dt(pi.at))} 取得（1店舗の買取価格。市場平均ではありません）` : `${esc(dt(pi.at))} に確認（自分で記録した価格）`}${pi.prev ? `<br>前回（同じ取得元）：${yen(pi.prev.p)}・${esc(dt(pi.prev.at))}` : ''}</p>` : '<p class="note">このカードのPSA10買取価格はまだ取得・記録されていません（0円とは別です）。</p>'}
+      <p class="vev" data-test="vprice-eval">評価額（${n}枚 × 買取価格）<b>${pi ? yen(n * pi.p) : '－'}</b></p>
+      <div class="seg vperiod" role="group" aria-label="グラフの期間">${PERIODS.map(([p, l]) => `<button type="button" data-v="period" data-p="${p}" aria-pressed="${chartPeriod === p}">${l}</button>`).join('')}</div>
+      ${chartHtml(hist, chartPeriod)}
+      ${hist.length ? `<details class="vhist"><summary>価格の記録（${hist.length}件）</summary><ul>${[...hist].reverse().map((r) => `<li><span>${esc(dt(r.at))}</span><span>${esc(r.src)}${r.k ? `（${r.k.includes('g') ? '最低保証額' : ''}${r.k === 'gb' ? '・' : ''}${r.k.includes('b') ? '強化買取' : ''}）` : ''}</span><b>${yen(r.p)}</b>${mine.some((m) => m.at === r.at && m.src === r.src) ? `<button type="button" class="btn small" data-v="delprice" data-at="${esc(r.at)}" data-src="${esc(r.src)}" aria-label="この記録を削除">削除</button>` : ''}</li>`).join('')}</ul></details>` : ''}
+      <button type="button" class="btn" data-v="addprice">買取価格を記録する</button>
+    </section>
+    <section class="vprice" data-test="pvinfo"><dl class="hmeta">
+      <dt>収録</dt><dd>${esc(c.product ?? '不明')}${c.note ? `<br><small>${esc(c.note)}</small>` : ''}</dd>
+      <dt>シリーズ</dt><dd>${esc(psaEraName(c.era))}・${esc(PKIND_LABEL[c.kind] ?? '')}</dd>
+      <dt>取得元の表記</dt><dd>${esc(c.title)}</dd>
+      ${c.imageRef ? '<dt>画像</dt><dd data-test="pv-ref">通常版参考画像（加工・仕様が違うため、実物の見た目とは異なります。正式な画像を取り込むと差し替わります）</dd>' : ''}
+      ${base ? `<dt>通常カード</dt><dd>${esc(base.series)} ${esc(numLabel(base))}（通常カードの画像を共用・所持枚数は別管理）</dd>` : ''}
+    </dl></section>
+    <div class="vnav">
+      <button type="button" class="btn" data-v="prev" ${viewerIndex <= 0 ? 'disabled' : ''}>‹ 前</button>
+      <button type="button" class="btn" data-v="next" ${viewerIndex < 0 || viewerIndex >= viewerList.length - 1 ? 'disabled' : ''}>次 ›</button>
+    </div>
+  </div>`;
+  $viewer.dataset.id = id;
+}
+$viewer.addEventListener('click', (e) => {
+  if (viewerMode !== 'psa') return;
+  const b = e.target.closest('button[data-pact]');
+  if (b) { psaCountAction($viewer.dataset.id, b.dataset.pact); return; }
+  if (e.target.closest('[data-v=pwant]')) togglePsaWant($viewer.dataset.id);
+});
+
+/** 保存・設定：PSA10 の価格・記録 */
+function psaSettingsHtml() {
+  if (!psaCatalog) return '';
+  const imgs = psaCatalog.cards.filter((c) => c.image && !c.imageRef).length;
+  const refs = psaCatalog.cards.filter((c) => c.imageRef).length;
+  const shared = psaCatalog.cards.filter((c) => c.baseId).length;
+  const prices = Object.values(P().prices ?? {}).reduce((n, l) => n + l.length, 0);
+  return `<section class="panel" data-test="psettings">
+      <h2>PSA10の買取価格</h2>
+      <p id="psastate" class="note" data-test="psastate">${psaFeedStateHtml()}</p>
+      <div class="btns"><button type="button" class="btn" id="psafetch" data-test="psafetch">PSA10の買取価格を今すぐ確認</button><a class="btn" href="#/psa10/history">PSA10登録履歴を見る</a></div>
+      <ul class="pkstat">
+        <li>掲載カード<b data-test="pcount">${fmt(psaCatalog.cards.length)} 種類</b></li>
+        <li>画像<b data-test="pimgcount">${fmt(imgs)} 種類（通常カードと共用 ${fmt(shared)}）</b></li>
+        <li>通常版参考画像<b data-test="prefcount">${fmt(refs)} 種類</b></li>
+        <li>画像未取得<b data-test="pnoimgcount">${fmt(psaCatalog.cards.length - imgs - refs)} 種類</b></li>
+        <li>手動で記録したPSA10の買取価格<b data-test="pprices">${prices} 件</b></li>
+        <li>PSA10登録履歴<b>${(P().history ?? []).length} 件</b></li>
+      </ul>
+      <p class="note">買取価格はタシカネ（PSA10買取表）の価格を、通常カードと同じ合言葉で暗号化して受け取ります。1店舗の買取価格で、市場平均ではありません。取得元のアクセス制限や利用条件の変更があったときは、自動取得を止めます（前回の価格はそのまま残ります）。</p>
+    </section>`;
+}
+document.addEventListener('click', (e) => { if (e.target.closest('#psafetch')) refreshPsaFeed(true); });
+
 // ---------- Service Worker ----------
 
 function registerSW() {
@@ -2692,6 +3192,6 @@ function registerSW() {
 }
 
 // テスト用に公開
-window.__pcc = { get state() { return state; }, get catalog() { return catalog; }, get fullCatalog() { return fullCatalog; }, get feed() { return feed; }, get boxCatalog() { return boxCatalog; }, saved: () => saveChain };
+window.__pcc = { get state() { return state; }, get catalog() { return catalog; }, get fullCatalog() { return fullCatalog; }, get feed() { return feed; }, get boxCatalog() { return boxCatalog; }, get psaCatalog() { return psaCatalog; }, get psaFeed() { return psaFeed; }, saved: () => saveChain };
 
 boot();

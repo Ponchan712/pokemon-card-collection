@@ -22,7 +22,7 @@ export const MAX_COUNT = 9999;
  * カード一覧にないIDの所持情報も消さずに残す（集計対象外）。シリーズの入れ替えや更新で一時的に一覧から外れても失わない。
  */
 export function emptyState() {
-  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [], collectionAdds: [], wants: {}, boxes: emptyBoxes() };
+  return { app: APP_ID, version: FORMAT_VERSION, updatedAt: null, counts: {}, prices: {}, session: null, history: [], collectionAdds: [], wants: {}, boxes: emptyBoxes(), psa10: emptyPsa() };
 }
 
 // ---------- カード一覧 ----------
@@ -527,9 +527,123 @@ export function boxStats(boxes, feed, list) {
   return { owned: st.owned, copies: st.copies, total: list.length, value: v.total, pricedTypes: v.ownedPriced, pricedCopies: list.reduce((n, b) => n + (priceInfo(boxes, feed, b.id) ? countOf(boxes, b.id) : 0), 0), unpricedTypes: v.unpricedTypes, unpricedCopies: v.unpricedCopies, partial: v.partial, priced: v.priced };
 }
 
-/** カードと BOX の総参考資産額（それぞれ価格を取得できたものだけ。未取得があれば partial） */
-export function totalAssets(card, box) {
-  return { card: card.total, box: box.value, total: card.total + box.value, cardPartial: card.partial, boxPartial: box.partial, partial: card.partial || box.partial, any: card.ownedPriced > 0 || box.pricedTypes > 0 };
+/** カード・BOX（・PSA10）の総参考資産額（それぞれ価格を取得できたものだけ。未取得があれば partial） */
+export function totalAssets(card, box, psa = null) {
+  const pv = psa ? psa.value : 0;
+  return { card: card.total, box: box.value, psa: pv, total: card.total + box.value + pv, cardPartial: card.partial, boxPartial: box.partial, psaPartial: !!psa?.partial, partial: card.partial || box.partial || !!psa?.partial, any: card.ownedPriced > 0 || box.pricedTypes > 0 || (psa?.pricedTypes ?? 0) > 0 };
+}
+
+// ---------- PSA10コレクション（Ver.2.1.0） ----------
+//
+// state.psa10 = { counts: { PSA10カードID: 所持枚数 }, prices: { ID: [手動の買取価格] }, wants: { ID: 登録日時 }, session, history }
+//  - 通常カードとは別の管理（同じカードの通常版と PSA10 は別の枚数・別の価格・別のほしいカード）
+//  - カードID は P10-00001 の形（data/psa10.json）。通常カードと同じ絵柄なら baseId と画像を共用する
+//  - 中身の形はカード・BOX と同じなので、集計・登録履歴・価格の処理を共用する
+//  - 価格データ（feed）は通常カードと別のファイル（data/psa10-prices.enc）。取得元はタシカネ（1店舗の買取価格。市場平均ではない）
+//    記録の k：'g'＝最低保証額と同じ価格、'b'＝強化買取（上乗せ中）。どちらもなければ通常の買取価格
+
+export const PSA_ID_RE = /^P10-\d{5}$/;
+export const emptyPsa = () => ({ counts: {}, prices: {}, wants: {}, session: null, history: [] });
+export const psaImagePath = (id) => (PSA_ID_RE.test(String(id ?? '')) ? `images/psa10/${id}.jpg` : null);
+/** 通常版参考画像（承認④）：加工違いのカードに、通常版の画像を参考として表示する置き場所。正式な画像（上）があればそちらを優先 */
+export const psaRefPath = (id) => (PSA_ID_RE.test(String(id ?? '')) ? `images/psa10/${id}-ref.jpg` : null);
+
+/** psa10.json を画面で使う形に整える（シリーズ＝時代ごとにまとめる。カードの処理と共用できるよう series・numberLabel を持たせる） */
+export function preparePsa(raw) {
+  if (!raw || raw.kind !== 'psa10' || !Array.isArray(raw.cards) || !Array.isArray(raw.eras)) throw new Error('PSA10データの形式が正しくありません。');
+  const ids = new Set();
+  const cards = raw.cards.map((c, i) => {
+    if (!PSA_ID_RE.test(c.id ?? '') || !c.name || !c.era) throw new Error(`PSA10カード「${String(c.id ?? '?').slice(0, 20)}」のデータが壊れています。`);
+    if (ids.has(c.id)) throw new Error(`PSA10のカードID「${c.id}」が重複しています。`);
+    ids.add(c.id);
+    return { ...c, series: c.era, numberLabel: c.numberLabel ?? c.number ?? '', order: i };
+  });
+  const series = raw.eras.map((e) => ({ code: e.code, name: e.name, cards: cards.filter((c) => c.era === e.code) })).filter((s) => s.cards.length);
+  return { ...raw, cards, series, byId: new Map(cards.map((c) => [c.id, c])) };
+}
+
+const okPsaId = (id) => PSA_ID_RE.test(id);
+/** 保存データ・バックアップの PSA10 管理データを確かめる（不正な値は捨てる。通常カードの ID は入れない） */
+export function cleanPsa(raw) {
+  const out = emptyPsa();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  if (raw.counts && typeof raw.counts === 'object' && !Array.isArray(raw.counts)) {
+    for (const [id, n] of Object.entries(raw.counts)) if (okPsaId(id) && Number.isInteger(n) && n > 0 && n <= MAX_COUNT) out.counts[id] = n;
+  }
+  out.prices = Object.fromEntries(Object.entries(cleanPrices(raw.prices)).filter(([id]) => okPsaId(id)));
+  out.wants = Object.fromEntries(Object.entries(cleanWants(raw.wants)).filter(([id]) => okPsaId(id)));
+  const s = cleanSession(raw.session);
+  if (s) out.session = { ...s, base: Object.fromEntries(Object.entries(s.base).filter(([id]) => okPsaId(id))) };
+  out.history = cleanHistory(raw.history).map((h) => ({ ...h, items: h.items.filter((x) => okPsaId(x.id)) })).filter((h) => h.items.length);
+  return out;
+}
+
+export const hasPsaData = (p) => !!p && (Object.keys(p.counts ?? {}).length || Object.keys(p.prices ?? {}).length || Object.keys(p.wants ?? {}).length || (p.history ?? []).length || !!p.session);
+
+/**
+ * PSA10 の価格データを確かめる（parseFeed と同じ決まり＋ grade: 'PSA10'）。
+ * 通常カードの相場データを PSA10 として読まない（逆も：通常カードの parseFeed は PSA10 の ID を一覧にないので使わない）
+ */
+export function parsePsaFeed(raw, psaCatalog) {
+  if (!raw || typeof raw !== 'object' || raw.grade !== 'PSA10') throw new Error('PSA10の価格データではありません。');
+  const f = parseFeed(raw, psaCatalog);
+  // 価格の種類（最低保証額と同じ・強化買取）は parseFeed で落ちるので、元の記録から付け直す
+  for (const [id, list] of Object.entries(f.cards)) {
+    const src = [...raw.cards[id]].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    f.cards[id] = list.map((r, i) => (typeof src[i]?.k === 'string' && /^g?b?$/.test(src[i].k) && src[i].k ? { ...r, k: src[i].k } : r));
+  }
+  return { ...f, grade: 'PSA10', sourceUpdated: typeof raw.sourceUpdated === 'string' ? raw.sourceUpdated.slice(0, 40) : null, disabled: raw.disabled === true, disabledReason: typeof raw.disabledReason === 'string' ? raw.disabledReason.slice(0, 200) : null };
+}
+
+/** 価格帯（絞り込み）：[値, 表示, 下限, 上限(未満)] */
+export const PSA_BANDS = [['lt5k', '5千円未満', 0, 5000], ['5k', '5千〜1万円', 5000, 10000], ['10k', '1万〜5万円', 10000, 50000], ['50k', '5万〜10万円', 50000, 100000], ['100k', '10万〜100万円', 100000, 1000000], ['1m', '100万円以上', 1000000, Infinity], ['none', '価格未取得', null, null]];
+
+/**
+ * PSA10 の絞り込み：own（all｜owned｜missing｜wanted）・era（シリーズ）・rarity・kind（種類）・band（価格帯）・q（名前・番号・商品名）
+ */
+export function filterPsa(list, psa, feed, f = {}) {
+  const q = normalize(f.q ?? '');
+  const band = PSA_BANDS.find((b) => b[0] === f.band);
+  return list.filter((c) => {
+    const n = countOf(psa, c.id);
+    if (f.own === 'owned' && n < 1) return false;
+    if (f.own === 'missing' && n > 0) return false;
+    if (f.own === 'wanted' && !isWanted(psa, c.id)) return false;
+    if (f.era && c.era !== f.era) return false;
+    if (f.rarity && c.rarity !== f.rarity) return false;
+    if (f.kind && c.kind !== f.kind) return false;
+    if (band) {
+      const p = priceInfo(psa, feed, c.id)?.p ?? null;
+      if (band[0] === 'none') { if (p !== null) return false; } else if (p === null || p < band[2] || p >= band[3]) return false;
+    }
+    if (q && !normalize(`${c.title ?? c.name} ${c.numberLabel ?? ''} ${c.product ?? ''} ${c.variant ?? ''}`).includes(q)) return false;
+    return true;
+  });
+}
+
+/**
+ * PSA10 の並べ替え（list はシリーズ順）。
+ * series：シリーズ順／high・low：買取価格順（未取得は最後）／up・down：前回比（円）が大きい上昇・下落順（比較できないものは最後）／
+ * change：変動の大きい順（率の絶対値）／count：所持枚数が多い順／value：評価額が高い順／new：ほしいカードの登録が新しい順
+ */
+export function sortPsa(list, psa, feed, mode = 'series') {
+  if (mode === 'high' || mode === 'low') return sortCards(list, psa, feed, mode);
+  const at = list.map((c, i) => ({ c, i }));
+  const last = (fn, desc = true) => at.map((x) => ({ ...x, v: fn(x.c) })).sort((x, y) => (x.v === null) - (y.v === null) || (desc ? (y.v ?? 0) - (x.v ?? 0) : (x.v ?? 0) - (y.v ?? 0)) || x.i - y.i).map((x) => x.c);
+  if (mode === 'up') return last((c) => { const d = priceInfo(psa, feed, c.id)?.diff; return d === null || d === undefined ? null : d; });
+  if (mode === 'down') return last((c) => { const d = priceInfo(psa, feed, c.id)?.diff; return d === null || d === undefined ? null : d; }, false);
+  if (mode === 'change') return last((c) => { const p = priceInfo(psa, feed, c.id)?.pctChange; return p === null || p === undefined ? null : Math.abs(p); });
+  if (mode === 'count') return at.sort((x, y) => countOf(psa, y.c.id) - countOf(psa, x.c.id) || x.i - y.i).map((x) => x.c);
+  if (mode === 'value') return last((c) => { const p = priceInfo(psa, feed, c.id); const n = countOf(psa, c.id); return p && n ? n * p.p : null; });
+  if (mode === 'new') return last((c) => (psa.wants?.[c.id] ? Date.parse(psa.wants[c.id]) : null));
+  return list;
+}
+
+/** PSA10 の集計：所持種類・総所持枚数・参考資産額（価格未取得の所持カードは0円にせず別に数える）・価格取得数 */
+export function psaStats(psa, feed, list) {
+  const st = statsOf(psa, list);
+  const v = valueStats(psa, feed, list);
+  return { owned: st.owned, copies: st.copies, total: list.length, value: v.total, pricedTypes: v.ownedPriced, unpricedTypes: v.unpricedTypes, unpricedCopies: v.unpricedCopies, partial: v.partial, priced: v.priced, coverage: v.coverage, wanted: list.filter((c) => isWanted(psa, c.id)).length };
 }
 
 // ---------- 買取相場（Ver.1.7.0） ----------
@@ -763,6 +877,8 @@ export function exportBackup(state, catalog) {
       ...(Object.keys(state.wants ?? {}).length ? { wants: state.wants } : {}),
       // BOXコレクション（Ver.2.0.0）：所持箱数・手動の買取価格・今回の登録・BOX登録履歴
       ...(hasBoxData(state.boxes) ? { boxes: state.boxes } : {}),
+      // PSA10コレクション（Ver.2.1.0）：所持枚数・手動の買取価格・ほしいカード・今回の登録・PSA10登録履歴
+      ...(hasPsaData(state.psa10) ? { psa10: state.psa10 } : {}),
     },
     null,
     1,
@@ -859,7 +975,13 @@ export function parseBackup(text, catalog) {
     if (!raw.boxes || typeof raw.boxes !== 'object' || Array.isArray(raw.boxes)) throw new Error('バックアップの中身が壊れています（BOXコレクション）。');
     boxes = cleanBoxes(raw.boxes);
   }
-  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [], collectionAdds: collectionAdds ?? [], wants: wants ?? {}, boxes: boxes ?? emptyBoxes() };
+  // PSA10コレクション（Ver.2.1.0 から。なければ null＝この端末の PSA10 データを残す）
+  let psa10 = null;
+  if (raw.psa10 !== undefined) {
+    if (!raw.psa10 || typeof raw.psa10 !== 'object' || Array.isArray(raw.psa10)) throw new Error('バックアップの中身が壊れています（PSA10コレクション）。');
+    psa10 = cleanPsa(raw.psa10);
+  }
+  const state = { ...emptyState(), counts, prices: prices ?? {}, session, history: history ?? [], collectionAdds: collectionAdds ?? [], wants: wants ?? {}, boxes: boxes ?? emptyBoxes(), psa10: psa10 ?? emptyPsa() };
   const ids = Object.keys(counts);
   const known = ids.filter((id) => catalog.byId.has(id));
   return {
@@ -879,6 +1001,7 @@ export function parseBackup(text, catalog) {
     wants,
     wantsSkipped,
     boxes,
+    psa10,
   };
 }
 
@@ -892,7 +1015,7 @@ export function upgradeState(raw) {
     if (!raw.counts || typeof raw.counts !== 'object' || Array.isArray(raw.counts)) return null;
     const counts = {};
     for (const [k, v] of Object.entries(raw.counts)) if (CARD_ID_RE.test(k) && Number.isInteger(v) && v > 0 && v <= MAX_COUNT) counts[k] = v;
-    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history), collectionAdds: cleanCollectionAdds(raw.collectionAdds), wants: cleanWants(raw.wants), boxes: cleanBoxes(raw.boxes) };
+    return { ...emptyState(), updatedAt: raw.updatedAt ?? null, migratedAt: raw.migratedAt ?? null, counts, prices: cleanPrices(raw.prices), session: cleanSession(raw.session), history: cleanHistory(raw.history), collectionAdds: cleanCollectionAdds(raw.collectionAdds), wants: cleanWants(raw.wants), boxes: cleanBoxes(raw.boxes), psa10: cleanPsa(raw.psa10) };
   }
   if (raw.version > FORMAT_VERSION) return null; // 新しい版のデータは読まない（壊さない）
   if (!raw.owned || typeof raw.owned !== 'object' || Array.isArray(raw.owned)) return null;
@@ -916,7 +1039,7 @@ export function pickState(cands) {
   if (!v2) return top;
   const counts = {};
   for (const id of Object.keys(top.counts)) counts[id] = Math.max(1, countOf(v2, id));
-  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [], collectionAdds: v2.collectionAdds ?? [], wants: v2.wants ?? {}, boxes: v2.boxes ?? emptyBoxes() };
+  return { ...top, counts, prices: v2.prices ?? {}, session: null, history: v2.history ?? [], collectionAdds: v2.collectionAdds ?? [], wants: v2.wants ?? {}, boxes: v2.boxes ?? emptyBoxes(), psa10: v2.psa10 ?? emptyPsa() };
 }
 
 /** 端末に保存する形。古い版（Ver.1.5.1まで）の画面でも所持・未所持が読めるよう owned も書く */
@@ -1090,6 +1213,27 @@ export class Store {
     let ls = false;
     try {
       localStorage.setItem(this.name + '__feed', JSON.stringify(feed));
+      ls = true;
+    } catch {}
+    return idb || ls;
+  }
+
+  /** PSA10 の価格データ（最後に正常に取得したもの・Ver.2.1.0）。通常カードの相場とは別の保存場所 */
+  async loadPsaFeed() {
+    const a = await this._get('psaFeed');
+    if (a) return a;
+    try {
+      return JSON.parse(localStorage.getItem(this.name + '__psafeed') ?? 'null');
+    } catch {
+      return null;
+    }
+  }
+
+  async savePsaFeed(feed) {
+    const idb = await this._put('psaFeed', feed);
+    let ls = false;
+    try {
+      localStorage.setItem(this.name + '__psafeed', JSON.stringify(feed));
       ls = true;
     } catch {}
     return idb || ls;

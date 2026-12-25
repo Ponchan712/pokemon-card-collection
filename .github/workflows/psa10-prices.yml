@@ -1,0 +1,39 @@
+# PSA10 買取価格の自動更新（無料の GitHub Actions・Ver.2.1.0）
+# 1日1回、タシカネの PSA10 買取表（毎朝更新）を読み、暗号化した data/psa10-prices.enc を更新する。
+# 通常カードの「買取相場の自動更新」（prices.yml）とは別のワークフロー。合言葉は同じ Secrets の PRICES_KEY。
+# アクセスを断られた・robots.txt で拒否されたときは、スクリプトが自動取得を停止する（前回の価格は残す）
+name: PSA10買取価格の自動更新
+on:
+  schedule:
+    - cron: '30 0 * * *' # 毎日 9:30（日本時間）。取得元の朝の更新のあと
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: psa10-prices
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: PSA10の買取価格を取得して暗号化
+        env:
+          PRICES_KEY: ${{ secrets.PRICES_KEY }}
+        run: node scripts/update-psa10-prices.mjs
+      - name: 変わっていれば保存
+        run: |
+          if git diff --quiet -- data/psa10-prices.enc && git ls-files --error-unmatch data/psa10-prices.enc >/dev/null 2>&1; then
+            echo "変更なし"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/psa10-prices.enc
+          git commit -m "PSA10買取価格の自動更新"
+          git pull --rebase
+          git push

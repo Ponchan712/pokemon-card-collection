@@ -547,3 +547,23 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .viewer .bvinfo .hmeta { font-size: 14px; }
 .btable td:first-child { overflow-wrap: anywhere; }
 .btable th:nth-child(2), .btable td:nth-child(2) { text-align: right; }
+
+/* ---------- PSA10コレクション（Ver.2.1.0） ---------- */
+.tabbar a { min-width: 0; }
+.tabbar .label { white-space: nowrap; }
+.pk { display: inline-block; font-size: 9px; font-weight: 800; border-radius: 4px; padding: 0 4px; margin-top: 2px; margin-right: 3px; white-space: nowrap; width: max-content; }
+.pk-g { color: #6b4e00; background: #fff0c2; border: 1px solid #e8c766; }
+.pk-b { color: #8a1c1c; background: #ffe3e0; border: 1px solid #f0a8a0; }
+.cell .pr .pk { justify-self: start; }
+.cell .cname .pvar { display: block; font-size: 10px; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.psatag { display: inline-block; font-size: 11px; font-weight: 800; color: #fff; background: #b42318; border-radius: 4px; padding: 0 5px; vertical-align: 2px; }
+.pmore { justify-content: center; margin: 12px 0; }
+.vpsa .vimgwrap .face.big { width: 100%; }
+.controls .seg button .star { display: inline-block; vertical-align: -2px; }
+.controls .seg button { white-space: nowrap; }
+.vinfo .t b .psatag, .psatag { color: #fff; }
+
+/* 通常版参考画像（Ver.2.1.0・承認④） */
+.vpsa .vimgwrap { position: relative; }
+.pref { position: absolute; left: 3px; right: 3px; bottom: 3px; font-size: 9px; font-weight: 700; line-height: 1.5; text-align: center; color: #fff; background: rgba(40,48,64,.78); border-radius: 4px; pointer-events: none; }
+.vimgwrap .pref { font-size: 12px; left: auto; right: 6px; bottom: 6px; padding: 1px 8px; }
