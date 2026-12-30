@@ -1,0 +1,7 @@
+{
+  "_note": "Google Drive 連携（Ver.2.2.0）の設定。ここに書くのは公開してよい値だけ（OAuth クライアントID・ブラウザ用APIキー（HTTPリファラーで制限）・Cloud プロジェクト番号）。クライアントシークレット・トークンは書かない",
+  "clientId": "999817517194-jb4t3nr3euic4c75uovkmvbh003bt53r.apps.googleusercontent.com",
+  "apiKey": "",
+  "appId": "999817517194",
+  "folderName": "ポケカコレクション"
+}

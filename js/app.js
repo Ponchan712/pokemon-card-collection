@@ -11,8 +11,12 @@ import {
   boxImagePath, sniffImageType,
   preparePsa, emptyPsa, filterPsa, sortPsa, psaStats, parsePsaFeed, psaImagePath, psaRefPath, PSA_ID_RE, PSA_BANDS,
 } from './core.js';
+import {
+  DRIVE_KINDS, driveConfig, driveState, tokenValid, isConnected, startAuth, handleAuthRedirect, disconnect, listPacks, packStatus,
+  syncPack, recordSync, pickPacks, forgetDriveSync, DriveAuthError, DriveNetError,
+} from './drive.js';
 
-export const APP_VERSION = '2.1.0';
+export const APP_VERSION = '2.2.0';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -141,6 +145,25 @@ let rawImagePaths = { series: [] };
 let boxRawImages = new Map();
 
 /**
+ * 画像パックの見出しの検査（ファイルから取り込む・Google Drive から取り込む の両方で同じ条件）。
+ * アプリが知っている画像の場所・画像の形式・ファイルの範囲を確かめ、1つでも違えば画像パック全体を拒否する
+ */
+function validatePackHeader(h, base, size) {
+  if (h.app !== 'pokemon-card-collection' || h.format !== 1 || !Array.isArray(h.files)) throw new Error('このアプリの画像パックではありません。');
+  const known = knownImagePaths();
+  const images = [], icons = [];
+  for (const f of h.files) {
+    const icon = typeof f.path === 'string' && PACK_ICON_RE.exec(f.path);
+    const okPath = icon ? f.type === 'image/png' : typeof f.path === 'string' && known.has(f.path);
+    if (!okPath || !/^image\/(jpeg|png|webp)$/.test(f.type) || !(f.size > 0) || !(f.offset >= 0) || base + f.offset + f.size > size) {
+      throw new Error(`画像パックの中身が正しくありません（${String(f.path).slice(0, 40)}）。`);
+    }
+    (icon ? icons : images).push(icon ? { ...f, name: icon[1] } : f);
+  }
+  return { images, icons };
+}
+
+/**
  * 画像パック（.pccpack）を読む。形式：'PCCPACK1'（8バイト）＋見出しの長さ（4バイト）＋見出しJSON＋画像データ。
  * 見出し：{ app, format, createdAt, dataVersion, files: [{ path, type, offset, size }] }（offset は画像データの先頭から）
  */
@@ -155,18 +178,8 @@ async function readPackHeader(file) {
   } catch {
     throw new Error('画像パックが壊れています（見出しを読めません）。');
   }
-  if (h.app !== 'pokemon-card-collection' || h.format !== 1 || !Array.isArray(h.files)) throw new Error('このアプリの画像パックではありません。');
-  const known = knownImagePaths();
   const base = 12 + len;
-  const images = [], icons = [];
-  for (const f of h.files) {
-    const icon = typeof f.path === 'string' && PACK_ICON_RE.exec(f.path);
-    const okPath = icon ? f.type === 'image/png' : typeof f.path === 'string' && known.has(f.path);
-    if (!okPath || !/^image\/(jpeg|png|webp)$/.test(f.type) || !(f.size > 0) || base + f.offset + f.size > file.size) {
-      throw new Error(`画像パックの中身が正しくありません（${String(f.path).slice(0, 40)}）。`);
-    }
-    (icon ? icons : images).push(icon ? { ...f, name: icon[1] } : f);
-  }
+  const { images, icons } = validatePackHeader(h, base, file.size);
   // BOX写真（Ver.2.0.4）：中身の先頭を読み、見出しの形式と一致しない（画像でない・形式が違う）ものは拒否する。
   // 件数が多いカード画像集は従来どおり（読み込みに時間をかけない）
   for (const f of images) {
@@ -293,11 +306,233 @@ async function importPack(e) {
   setTimeout(() => location.reload(), 500);
 }
 
+// ---------- Google Drive から画像集を取り込む（Ver.2.2.0） ----------
+
+let driveBusy = false;
+let driveFiles = null; // 最後に確認した Google Drive の画像集 { kind: file }
+let driveNote = null; // { cls, html }：設定画面に出す案内（再接続など）
+let driveCfg = null;
+let driveProg = null; // { text, pct }：取り込み中の進み具合
+const KIND_LABEL = Object.fromEntries(DRIVE_KINDS.map((k) => [k.kind, k.label]));
+const mbStr = (n) => `${(Number(n) / 1024 / 1024).toFixed(Number(n) < 10 * 1024 * 1024 ? 1 : 0)}MB`;
+const jdt = (iso) => (iso ? new Date(iso).toLocaleString('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '－');
+const RECONNECT_BTN = '<br><button class="btn primary" id="dreconnect" data-test="dreconnect">Google Driveに再接続</button>';
+
+function driveBoxHtml() {
+  if (!driveCfg) return '<p class="note">Google Drive連携：確認中…</p>';
+  if (!driveCfg.ready) return '<h3 class="subh">Google Drive</h3><p class="note" data-test="drive-notready">Google Drive連携は準備中です（設定が終わると、ここから最新の画像をまとめて更新できます）。</p>';
+  const s = driveState();
+  const note = driveNote ? `<p class="${driveNote.cls}" data-test="drive-note" role="status">${driveNote.html}</p>` : '';
+  if (!isConnected(s)) {
+    return `<h3 class="subh">Google Drive</h3>
+      <p>Google Driveの「${esc(driveCfg.folderName)}」の画像集から、最新の画像をまとめて取り込めます（ファイルの保存や送信は不要）。</p>${note}
+      <div class="btns"><button class="btn primary wide" id="dconnect" data-test="dconnect">Google Driveに接続</button></div>
+      <p class="note">Googleアカウントでログインします。このアプリが読めるのは<b>画像集だけ</b>です（ほかのファイルは見えません）。</p>
+      <p class="note"><a href="privacy.html" target="_blank" rel="noopener">プライバシーポリシー</a>｜<a href="terms.html" target="_blank" rel="noopener">利用規約</a></p>`;
+  }
+  const dis = driveBusy ? 'disabled' : '';
+  const rows = DRIVE_KINDS.map(({ kind, label }) => {
+    const f = driveFiles?.[kind];
+    const was = s.files?.[kind];
+    const st = driveFiles ? packStatus(kind, f, s) : null;
+    const txt = !driveFiles ? (was?.complete ? `取り込み済み（${jdt(was.at)}）` : '－')
+      : st === 'none' ? '<span class="pend">画像集なし</span>'
+      : st === 'latest' ? `<span class="ok">最新</span>（${fmt(was.count ?? 0)}枚・${jdt(was.at)}）`
+      : st === 'resume' ? '<span class="warnc">途中（続きから再開）</span>'
+      : st === 'new' ? '<span class="warnc">未取り込み</span>' : '<span class="warnc">更新あり</span>';
+    const meta = f ? `<small>Drive：${jdt(f.modifiedTime)}更新・${mbStr(f.size)}${f.properties?.pccCount ? `・${fmt(Number(f.properties.pccCount))}枚` : ''}</small>` : '';
+    const btn = f && st !== 'latest' ? `<button class="btn small" data-dkind="${kind}" ${dis}>更新</button>` : '';
+    return `<li data-dk="${kind}" data-st="${st ?? ''}"><span class="dv"><b>${label}</b>　${txt}${meta}</span>${btn}</li>`;
+  }).join('');
+  return `<h3 class="subh">Google Drive</h3>
+    <p class="progress-line" data-test="dconnected"><span class="ok">✓ 接続中</span>${s.email ? `：${esc(s.email)}` : ''}</p>${note}
+    <div class="btns"><button class="btn primary wide" id="dsync" data-test="dsync" ${dis}>最新の画像をまとめて更新する</button></div>
+    <p id="dstate" class="progress-line" data-test="dstate">${esc(driveProg?.text ?? '')}</p>
+    <div class="bar${driveProg ? '' : ' hidden'}" id="dbarw"><span id="dbar" style="width:${driveProg?.pct ?? 0}%"></span></div>
+    <ul class="pkstat dlist" data-test="dlist">${rows}</ul>
+    <div class="btns"><button class="btn" id="dpick" data-test="dpick" ${dis}>Google Driveから取り込む（画像集を選ぶ）</button>
+      <button class="btn" id="dcheck" ${dis}>更新を確認</button>
+      <button class="btn danger" id="ddisc" ${dis}>接続を解除</button></div>
+    <details class="more"><summary>Google Driveについて</summary>
+      <p class="note">更新されていない画像集と、この端末にある同じ画像は取得しません。通信が途切れても取り込み済みの画像は残り、もう一度押すと<b>続きから再開</b>します。取り込んだ画像は通信なしで表示できます。</p>
+      <p class="note">所持枚数・ほしいカード・登録履歴・記録した価格・自分で登録した写真は変わりません（端末ごとに別々に保存）。</p>
+      <p class="note">共有された画像集が表示されないときは、「Google Driveから取り込む（画像集を選ぶ）」で、共有された画像集（.pccpack）を選んでください（初回だけ）。</p>
+    </details>`;
+}
+
+function renderDriveBox() {
+  const el = document.getElementById('drivebox');
+  if (!el) return;
+  el.innerHTML = driveBoxHtml();
+  bindDriveBox();
+}
+
+function bindDriveBox() {
+  const el = document.getElementById('drivebox');
+  if (!el) return;
+  if (!driveCfg) { driveConfig().then((c) => { driveCfg = c; renderDriveBox(); refreshDriveList(); }); return; }
+  el.querySelector('#dconnect')?.addEventListener('click', () => startAuth());
+  el.querySelector('#dsync')?.addEventListener('click', () => runDriveSync());
+  el.querySelector('#dcheck')?.addEventListener('click', () => refreshDriveList(true));
+  el.querySelector('#dpick')?.addEventListener('click', drivePick);
+  el.querySelector('#ddisc')?.addEventListener('click', driveDisconnect);
+  el.querySelector('#dreconnect')?.addEventListener('click', () => startAuth({ pending: driveNote?.pending ?? { action: 'sync' } }));
+  el.querySelectorAll('[data-dkind]').forEach((b) => b.addEventListener('click', () => runDriveSync([b.dataset.dkind])));
+}
+
+/** Google Drive の画像集の更新を確かめる（接続が有効なときだけ。通信は1回）。manual：期限切れなら再接続する */
+async function refreshDriveList(manual = false) {
+  if (!driveCfg?.ready || !isConnected() || driveBusy) return;
+  if (!tokenValid()) {
+    if (manual) return startAuth({ silent: true, pending: { action: 'check' } });
+    return;
+  }
+  try {
+    driveFiles = await listPacks();
+    if (!Object.keys(driveFiles).length) driveNote = { cls: 'warn', html: 'Google Driveに、このアプリで使える画像集が見つかりません。共有された画像集を使うときは「Google Driveから取り込む（画像集を選ぶ）」で選んでください（初回だけ）。' };
+  } catch (e) {
+    driveNote = driveErrorNote(e);
+  }
+  renderDriveBox();
+}
+
+function driveErrorNote(e, done = 0, pending = { action: 'sync' }) {
+  if (e instanceof DriveAuthError) return { cls: 'warn', pending, html: `<b>Google Driveへの接続の有効期限が切れました。</b>「Google Driveに再接続」を押してください。${done ? `（ここまでに取り込んだ ${fmt(done)} 枚は保存済み）` : ''}${RECONNECT_BTN}` };
+  if (e instanceof DriveNetError || e?.name === 'TypeError') return { cls: 'warn', html: `<b>通信が途切れたため、取り込みを一時停止しました。</b>取り込み済みの画像${done ? `（今回 ${fmt(done)} 枚）` : ''}はそのまま残っています。通信できる場所で、もう一度「最新の画像をまとめて更新する」を押すと<b>続きから再開</b>します。` };
+  if (e?.name === 'QuotaExceededError') return { cls: 'warn', html: '端末の空き容量が足りません。不要なファイルを削除してから、もう一度押してください（取り込み済みの画像はそのままです）。' };
+  return { cls: 'warn', html: esc(e?.message ?? 'Google Driveから取り込めませんでした') };
+}
+
+/** Google の接続画面から戻ったあと */
+async function afterDriveAuth(r) {
+  driveCfg = await driveConfig();
+  if (!r.ok) {
+    const again = ['interaction_required', 'login_required', 'consent_required'].includes(r.error);
+    driveNote = again ? { cls: 'warn', pending: r.pending, html: `<b>Google Driveに再接続してください。</b>（ログインの有効期限が切れています）${RECONNECT_BTN}` }
+      : r.error === 'access_denied' ? { cls: 'warn', html: 'Google Driveへの接続が許可されませんでした。もう一度「Google Driveに接続」を押してください。' }
+      : { cls: 'warn', html: 'Google Driveに接続できませんでした。もう一度お試しください。' };
+    return renderDriveBox();
+  }
+  toast('Google Driveに接続しました');
+  if (r.pending?.action === 'sync') return runDriveSync(r.pending.kinds ?? null, true);
+  if (r.pending?.action === 'pick') return drivePick();
+  return refreshDriveList();
+}
+
+async function driveDisconnect() {
+  const ok = await confirmDialog({ title: 'Google Driveとの接続を解除しますか？', body: '<p>この端末の接続情報を削除します。<b>取り込んだ画像・所持データはそのまま残ります。</b>もう一度使うときは「Google Driveに接続」を押してください。</p>', ok: '接続を解除' });
+  if (!ok) return;
+  await disconnect();
+  driveFiles = null;
+  driveNote = null;
+  driveProg = null;
+  toast('Google Driveとの接続を解除しました');
+  renderDriveBox();
+}
+
+async function drivePick() {
+  if (!tokenValid()) return startAuth({ silent: true, pending: { action: 'pick' } });
+  try {
+    const ids = await pickPacks();
+    if (!ids.length) return;
+    toast(`${ids.length} 件の画像集を選びました`);
+    await runDriveSync();
+  } catch (e) {
+    if (e instanceof DriveAuthError) return startAuth({ silent: true, pending: { action: 'pick' } });
+    driveNote = { cls: 'warn', html: `画像集を選ぶ画面を開けませんでした（${esc(e?.message ?? '')}）。iPhoneで開けないときは、PCなどのブラウザで同じGoogleアカウントでこのアプリを開き、画像集を1回選んでください（選んだ画像集はこのiPhoneでも使えます）。` };
+    renderDriveBox();
+  }
+}
+
+/** 最新の画像をまとめて更新する（kinds：特定の画像集だけ）。fromAuth：接続画面から戻った直後（続けて接続画面へは行かない） */
+async function runDriveSync(kinds = null, fromAuth = false) {
+  if (driveBusy) return;
+  driveCfg ??= await driveConfig();
+  if (!driveCfg.ready) return;
+  if (isIOS() && !isStandalone()) {
+    driveNote = { cls: 'warn', html: 'iPhoneのSafariで開いています。画像は<b>ホーム画面に追加したアプリの中</b>で取り込んでください（Safariとホーム画面のアプリは保存場所が別です）。' };
+    return renderDriveBox();
+  }
+  if (!tokenValid()) {
+    if (fromAuth) { driveNote = driveErrorNote(new DriveAuthError('expired'), 0, { action: 'sync', kinds }); return renderDriveBox(); }
+    return startAuth({ silent: true, pending: { action: 'sync', kinds } });
+  }
+  driveBusy = true;
+  driveNote = null;
+  driveProg = { text: 'Google Driveの画像集を確認中…', pct: 0 };
+  renderDriveBox();
+  const show = (text, pct) => {
+    driveProg = { text, pct: pct ?? driveProg?.pct ?? 0 };
+    const a = document.getElementById('dstate');
+    if (a) a.textContent = text;
+    const b = document.getElementById('dbar');
+    if (b) b.style.width = `${Math.max(0, Math.min(100, driveProg.pct))}%`;
+  };
+  let fetched = 0, cur = null, reauth = false;
+  const summary = [];
+  try { await navigator.storage?.persist?.(); } catch {}
+  try {
+    driveFiles = await listPacks();
+    const targets = (kinds ?? DRIVE_KINDS.map((k) => k.kind)).filter((k) => driveFiles[k]);
+    if (!targets.length) {
+      driveNote = { cls: 'warn', html: 'Google Driveに、このアプリで使える画像集が見つかりません。共有された画像集を使うときは「Google Driveから取り込む（画像集を選ぶ）」で選んでください（初回だけ）。' };
+      driveProg = null;
+      return;
+    }
+    for (const k of targets) {
+      const f = driveFiles[k];
+      cur = k;
+      if (packStatus(k, f) === 'latest') { summary.push(`${KIND_LABEL[k]}：最新（取得なし）`); continue; }
+      const prev = driveState().files?.[k];
+      recordSync(k, f, false, { count: prev?.count ?? 0 });
+      const r = await syncPack(k, f, {
+        cacheName: IMAGE_CACHE,
+        validate: (h, base, size) => validatePackHeader(h, base, size),
+        cached: await cachedImagePaths(),
+        onProgress: (p) => {
+          if (p.phase === 'check') show(`${KIND_LABEL[k]}：この端末の画像を確認中… ${fmt(p.done)} / ${fmt(p.total)}`, 0);
+          else {
+            const pct = p.bytesNeed ? (p.bytes / p.bytesNeed) * 100 : 100;
+            show(`${KIND_LABEL[k]}：取り込み中 ${pct.toFixed(0)}%（${fmt(p.done)} / ${fmt(p.need)} 枚・${mbStr(p.bytes)} / ${mbStr(p.bytesNeed)}）${p.skipped ? `・変更なし ${fmt(p.skipped)} 枚` : ''}`, pct);
+          }
+        },
+      });
+      fetched += r.fetched;
+      recordSync(k, f, true, { count: r.total, fetched: r.fetched, createdAt: r.header.createdAt ?? null });
+      summary.push(`${KIND_LABEL[k]}：${fmt(r.total)} 枚（新しく取得 ${fmt(r.fetched)} 枚・変更なし ${fmt(r.skipped)} 枚）`);
+    }
+    // 取り込みの記録（画面の「取り込み済み」）：数は端末に実際にある画像で数える
+    const known = knownImagePaths();
+    const have = await cachedImagePaths();
+    const count = [...have].filter((p) => known.has(p)).length;
+    const driveBytes = Object.values(driveState().files ?? {}).reduce((n, x) => n + (x.complete ? x.size ?? 0 : 0), 0);
+    const info = { ...(packInfo ?? {}), createdAt: packInfo?.createdAt ?? new Date().toISOString(), dataVersion: packInfo?.dataVersion ?? null, count, icons: !!packInfo?.icons, bytes: Math.max(packInfo?.bytes ?? 0, driveBytes), importedAt: new Date().toISOString(), drive: true };
+    await (await caches.open(IMAGE_CACHE)).put(packInfoUrl(), new Response(JSON.stringify(info), { headers: { 'Content-Type': 'application/json' } }));
+    packInfo = info;
+    driveProg = { text: `✓ 更新完了（${jdt(new Date().toISOString())}）`, pct: 100 };
+    driveNote = { cls: 'progress-line', html: `<span class="ok" data-test="drive-done">✓ 更新完了</span>：新しく取得 ${fmt(fetched)} 枚<br>${summary.map(esc).join('<br>')}` };
+    if (fetched) {
+      toast(`Google Driveから ${fmt(fetched)} 枚の画像を取り込みました`);
+      setTimeout(() => location.reload(), 1500);
+    } else toast('画像はすべて最新です');
+  } catch (e) {
+    driveNote = driveErrorNote(e, fetched, { action: 'sync', kinds });
+    if (cur) driveProg = { text: `${KIND_LABEL[cur]}：一時停止（取り込み済みの画像は残っています）`, pct: driveProg?.pct ?? 0 };
+    // 取り込みの途中で接続の有効期限が切れた：自動で再接続して、続きから再開する（接続画面から戻った直後は案内を出す）
+    reauth = e instanceof DriveAuthError && !fromAuth;
+  } finally {
+    driveBusy = false;
+    renderDriveBox();
+  }
+  if (reauth) startAuth({ silent: true, pending: { action: 'sync', kinds } });
+}
+
 async function deletePack() {
   const ok = await confirmDialog({ title: '取り込んだ画像を削除しますか？', body: '<p>この端末に保存したカード画像・パック写真を削除します。所持データは消えません。</p>', ok: '削除する', danger: true });
   if (!ok) return;
   const cache = await caches.open(IMAGE_CACHE);
   for (const req of await cache.keys()) if (new URL(req.url).pathname.includes('/images/')) await cache.delete(req);
+  forgetDriveSync();
   toast('画像を削除しました');
   setTimeout(() => location.reload(), 500);
 }
@@ -341,6 +576,9 @@ async function applyCustomIcon() {
 // ---------- 起動 ----------
 
 async function boot() {
+  // Google Drive の接続画面から戻ってきたとき（#access_token=…）：受け取ってから画面を表示する
+  let authRet = null;
+  try { authRet = await handleAuthRedirect(); } catch {}
   try {
     const res = await fetch('data/cards.json', { cache: 'no-cache' });
     if (!res.ok) throw new Error(`カードデータを読み込めませんでした（${res.status}）`);
@@ -406,6 +644,7 @@ async function boot() {
   window.addEventListener('hashchange', route);
   route();
   registerSW();
+  if (authRet) afterDriveAuth(authRet);
   refreshPsaFeed();
   setInterval(() => { if (navigator.onLine) refreshPsaFeed(); }, 60 * 60 * 1000);
   window.addEventListener('online', () => refreshPsaFeed());
@@ -1628,6 +1867,8 @@ function renderSettings() {
   const packSection = imageMode !== 'import' ? '' : `
     <section class="panel" data-test="imports">
       <h2>画像の取り込み</h2>
+      <div id="drivebox" data-test="drive">${driveBoxHtml()}</div>
+      <h3 class="subh">ファイルから手動で取り込む</h3>
       <p>画像パック「<b>ポケモンカード画像集.pccpack</b>」を選ぶだけで、カード画像・パック写真・ホーム画面のアイコンを<b>まとめて</b>取り込みます。</p>
       ${iosSafari ? '<p class="warn" data-test="ios-safari-warn">iPhoneのSafariで開いています。Safariとホーム画面のアプリは保存場所が別なので、ここでは<b>ホーム画面のアイコンだけ</b>を設定します。画像は「ホーム画面に追加」したアプリの中で、同じボタンから取り込んでください。</p>' : ''}
       <div class="btns"><label class="btn primary wide" for="packfile" data-test="packbtn">画像をまとめて取り込む</label>
@@ -1733,6 +1974,7 @@ function renderSettings() {
         ${catalog.series.map((s) => `<tr><td>${esc(s.code)} ${esc(s.name)}</td><td>${s.cards.length}</td><td>${s.cards.filter((c) => c.image).length}</td></tr>`).join('')}
       </table>
       <p class="note">カード情報の出典：ポケモンカードゲーム公式ホームページ（${esc(catalog.source)}）ほか。ポケモンカードゲームの著作権は(株)ポケモン・(株)クリーチャーズ・(株)ゲームフリーク・任天堂に帰属します。このアプリは個人が作成した非公式のチェックリストで、権利者とは関係ありません。所持データはこの端末の中だけに保存され、ほかの人や作者には送信されません。</p>
+      <p class="note" data-test="policylinks"><a href="privacy.html" target="_blank" rel="noopener">プライバシーポリシー</a>｜<a href="terms.html" target="_blank" rel="noopener">利用規約</a></p>
     </section>
   `;
   $main.querySelector('#export').addEventListener('click', doExport);
@@ -1741,6 +1983,7 @@ function renderSettings() {
   $main.querySelector('#clear').addEventListener('click', doClear);
   $main.querySelector('#cacheimgs')?.addEventListener('click', cacheAllImages);
   $main.querySelector('#packfile')?.addEventListener('change', importPack);
+  bindDriveBox();
   $main.querySelectorAll('[data-zdel]').forEach((b) => b.addEventListener('click', () => deleteZukanImages(b.dataset.zdel)));
   fillZukanSizes();
   fillBoxSize();
@@ -2126,6 +2369,7 @@ async function deleteZukanImages(code) {
   if (!ok) return;
   const cache = await caches.open(IMAGE_CACHE);
   for (const p of paths) await cache.delete(new URL(p, location.href).href);
+  forgetDriveSync('zukan');
   toast(`「${s.name}」の画像を削除しました`);
   setTimeout(() => location.reload(), 500);
 }
@@ -2620,6 +2864,7 @@ async function deleteBoxImages() {
   if (!ok) return;
   const cache = await caches.open(IMAGE_CACHE);
   for (const p of boxRawImages.values()) await cache.delete(new URL(p, location.href).href);
+  forgetDriveSync('box');
   toast('BOX写真を削除しました');
   setTimeout(() => location.reload(), 500);
 }

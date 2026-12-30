@@ -567,3 +567,14 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .vpsa .vimgwrap { position: relative; }
 .pref { position: absolute; left: 3px; right: 3px; bottom: 3px; font-size: 9px; font-weight: 700; line-height: 1.5; text-align: center; color: #fff; background: rgba(40,48,64,.78); border-radius: 4px; pointer-events: none; }
 .vimgwrap .pref { font-size: 12px; left: auto; right: 6px; bottom: 6px; padding: 1px 8px; }
+
+/* Google Drive の画像集（Ver.2.2.0） */
+.subh { font-size: 15px; margin: 16px 0 6px; color: var(--navy); }
+#drivebox .subh { margin-top: 4px; }
+.warnc { color: #b45309; font-weight: 700; }
+.dlist li { align-items: center; }
+.dlist .dv { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dlist .dv small { color: var(--muted); font-size: 12px; }
+.dlist .ok, .dlist .pend { width: auto; }
+.dlist li .btn { margin-left: auto; flex: none; }
+#dstate:empty { display: none; }

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>プライバシーポリシー｜ポケカコレクション</title>
+<meta name="robots" content="noindex">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<style>
+body{font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;line-height:1.75;color:#1d2433;background:#f3f5fa;margin:0}
+main{max-width:760px;margin:0 auto;padding:20px 18px 48px;background:#fff;min-height:100vh;box-sizing:border-box}
+h1{font-size:1.4rem;color:#1f3a6e;margin:.2em 0 .6em}h2{font-size:1.1rem;color:#1f3a6e;border-left:4px solid #1f3a6e;padding-left:8px;margin-top:1.8em}
+table{border-collapse:collapse;width:100%;font-size:.92rem}th,td{border:1px solid #d5dbe8;padding:6px 8px;text-align:left;vertical-align:top}th{background:#eef2fa}
+code{background:#eef2fa;padding:0 4px;border-radius:4px;word-break:break-all}.small{font-size:.88rem;color:#555}a{color:#1f5bbf}
+</style>
+</head>
+<body>
+<main>
+<p class="small"><a href="./">‹ ポケカコレクションへ戻る</a>｜<a href="terms.html">利用規約</a></p>
+<h1>プライバシーポリシー</h1>
+<p class="small">対象：ポケカコレクション（<code>https://ponchan712.github.io/pokemon-card-collection/</code>）と、画像集を作るPC用ツール「PON IMAGE COLLECTOR」／制定・最終更新：2026年12月30日</p>
+
+<p>ポケカコレクション（以下「本アプリ」）は、個人が作成した非公式のポケモンカード所持チェックアプリです。本アプリには作者が運営するサーバーやデータベースはなく、利用者のデータを作者が受け取ることはありません。ここでは、本アプリが扱う情報と、Google Drive 連携で Google のデータをどのように使うかを説明します。</p>
+
+<h2>1．この端末の中だけに保存する情報</h2>
+<p>次の情報は、利用者の端末のブラウザ（IndexedDB・localStorage・Cache Storage）の中だけに保存し、作者やほかの人には送信しません。</p>
+<ul>
+<li>カードの所持枚数・ほしいカード・カード登録履歴・自分で記録した買取価格</li>
+<li>取り込んだ画像（カード・PSA10・BOX・図鑑の画像集）と、自分で登録した写真・アイコン</li>
+<li>相場の自動更新に使う合言葉（入力した場合）</li>
+<li>Google Drive 連携の情報（後述のアクセストークン・Googleアカウントのメールアドレス・取り込んだ画像集の記録）</li>
+</ul>
+<p>バックアップ機能で保存したファイルは、利用者が選んだ場所に保存されます。端末どうしでデータを自動で同期することはありません。</p>
+
+<h2>2．本アプリが通信する先</h2>
+<table>
+<tr><th>通信先</th><th>目的</th><th>送る情報</th></tr>
+<tr><td>GitHub Pages（<code>ponchan712.github.io</code>）</td><td>アプリ本体・カード一覧・暗号化した相場データの読み込み</td><td>通常のWebページの閲覧と同じ情報（GitHub がアクセス記録を扱う場合があります）。所持データは送りません</td></tr>
+<tr><td>Google（<code>accounts.google.com</code>・<code>www.googleapis.com</code>・<code>apis.google.com</code>・<code>oauth2.googleapis.com</code>）</td><td>Google Drive 連携を使うときだけ：ログイン・画像集の一覧と取得・画像集の選択画面・連携解除</td><td>Google のログイン情報（Google の画面で入力）、アクセストークン、取得する画像集のファイルID</td></tr>
+</table>
+<p>広告・アクセス解析・外部への販売や提供は行いません。</p>
+
+<h2>3．Google Drive 連携で使う Google のデータ</h2>
+<p><b>要求する権限：</b><code>https://www.googleapis.com/auth/drive.file</code> のみです。この権限では、本アプリ（同じ Google Cloud プロジェクトの PON IMAGE COLLECTOR を含む）が作成したファイルと、利用者が選択画面（Google Picker）で選んだファイルだけにアクセスできます。Google Drive のほかのファイルや一覧は見えません。Google Drive 全体へのアクセスは要求しません。</p>
+<table>
+<tr><th>データ</th><th>使い方</th><th>保存場所</th></tr>
+<tr><td>画像集ファイル（<code>.pccpack</code>）の名前・ID・サイズ・更新日時・版</td><td>新しい画像集があるかの確認と、変更のない画像集を取得しないための比較</td><td>この端末（localStorage）</td></tr>
+<tr><td>画像集ファイルの中身</td><td>カード等の画像を取り出して、この端末に保存（オフラインでも表示するため）</td><td>この端末（Cache Storage）</td></tr>
+<tr><td>Googleアカウントのメールアドレス・表示名</td><td>接続中のアカウントの表示と、次回のログインを簡単にするため</td><td>この端末（localStorage）</td></tr>
+<tr><td>アクセストークン（有効期限 約1時間）</td><td>Google Drive API の呼び出し</td><td>この端末（localStorage）。更新用トークンは本アプリでは受け取りません</td></tr>
+</table>
+<p><b>本アプリ（iPhone などのブラウザ）は Google Drive のファイルを読むだけです。</b>ファイルの作成・変更・削除・共有はしません。</p>
+<p><b>PON IMAGE COLLECTOR（作者のPCで動くツール）</b>は、作者自身の Google Drive に「ポケカコレクション」フォルダを作り、画像集ファイルを保存・更新します。ツールの接続情報（更新用トークン等）はそのPCの中だけに保存し、公開しません。友達との共有機能は、画像の権利関係が確認できるまで無効にしています。Google Drive の一般公開（リンクを知っている全員への公開）は使いません。</p>
+<p><b>Google API から受け取ったデータの使用は、<a href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener">Google API サービスのユーザーデータに関するポリシー</a>（限定使用の要件を含む）に従います。</b>Google のデータは上記の機能のためだけに使い、第三者への提供・販売・広告・AIの学習には使いません。また、人がそのデータを読むことはありません。</p>
+
+<h2>4．連携の解除とデータの削除</h2>
+<ul>
+<li><b>連携の解除：</b>本アプリの「保存・設定 → 画像の取り込み → Google Drive」の「接続を解除」で、アクセストークンを Google に失効させ、この端末の連携情報（トークン・メールアドレス・取り込みの記録）を削除します。取り込み済みの画像は残ります。</li>
+<li><b>Google 側からの解除：</b><a href="https://myaccount.google.com/permissions" rel="noopener">Googleアカウントの「サードパーティ製のアプリとサービス」</a>から、本アプリ（PON Pokemon Collection）のアクセスを削除できます。</li>
+<li><b>画像の削除：</b>「保存・設定」の画像の削除ボタンで、この端末の画像を削除できます。ブラウザのWebサイトデータを削除すると、本アプリのすべてのデータ（所持データを含む）が消えます。先にバックアップを保存してください。</li>
+<li>作者は利用者のデータを持っていないため、作者側で削除するデータはありません。</li>
+</ul>
+
+<h2>5．お子さまの利用</h2>
+<p>Googleアカウントの利用は Google の年齢条件に従います。保護者の方の管理のもとでご利用ください。</p>
+
+<h2>6．変更</h2>
+<p>このポリシーを変更するときは、このページを更新し、最終更新日を改めます。</p>
+
+<h2>7．お問い合わせ</h2>
+<p><a href="https://github.com/Ponchan712/pokemon-card-collection/issues" rel="noopener">GitHub の Issues</a>（公開の場です。個人情報は書かないでください）</p>
+</main>
+</body>
+</html>
