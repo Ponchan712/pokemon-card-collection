@@ -578,3 +578,25 @@ table.src th, table.src td { border-bottom: 1px solid var(--border); padding: 5p
 .dlist .ok, .dlist .pend { width: auto; }
 .dlist li .btn { margin-left: auto; flex: none; }
 #dstate:empty { display: none; }
+
+/* ---------- 絞り込み・並べ替えの折りたたみ（Ver.2.2.1）：上部に固定するのは1行のボタンだけ ---------- */
+.controls.fold { display: block; padding: 4px 0; top: var(--topbar-h, calc(52px + var(--safe-top))); }
+.cbar {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px; padding: 4px 10px;
+  border: 1.5px solid var(--border); border-radius: 12px; background: var(--card); color: var(--ink); text-align: left; font: inherit;
+}
+.cbar .ctog { flex: none; font-size: 14px; font-weight: 800; color: var(--navy); white-space: nowrap; }
+.cbar .chev { display: inline-block; width: 7px; height: 7px; margin: 0 2px 3px 7px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg); transition: transform .15s; }
+.controls.fold:not(.folded) .cbar .chev { transform: rotate(-135deg); margin-bottom: -1px; }
+.cbar .csum { flex: 1; min-width: 0; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cbar .ccount { flex: none; font-size: 13px; font-weight: 800; white-space: nowrap; }
+.controls.fold:not(.folded) .cbar { border-color: var(--navy); }
+/* 開いた欄はカード一覧の上に重ねる（一覧の位置を動かさない） */
+.cpanel {
+  position: absolute; left: 0; right: 0; top: 100%; display: grid; gap: 8px; padding: 2px 0 10px;
+  background: var(--bg); box-shadow: 0 10px 12px -8px rgba(20, 30, 60, .35);
+  max-height: calc(100vh - 140px - var(--safe-top)); max-height: calc(100dvh - 140px - var(--safe-top)); overflow-y: auto; overscroll-behavior: contain;
+}
+.controls.folded .cpanel { display: none; }
+.zcontrols.fold .cpanel .chips { margin-top: 0; }
+.controls.fold + .resultinfo { margin: 0 2px 6px; }

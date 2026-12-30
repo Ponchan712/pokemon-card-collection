@@ -16,7 +16,7 @@ import {
   syncPack, recordSync, pickPacks, forgetDriveSync, DriveAuthError, DriveNetError,
 } from './drive.js';
 
-export const APP_VERSION = '2.2.0';
+export const APP_VERSION = '2.2.1';
 const IMAGE_CACHE = 'pcc-images'; // sw.js と同じ名前（版をまたいで残す）
 
 const $main = document.getElementById('main');
@@ -861,6 +861,75 @@ function route() {
   routeTo(h);
   if (restoreY !== null) { window.scrollTo(0, restoreY); requestAnimationFrame(() => window.scrollTo(0, restoreY)); }
 }
+
+// ---------- 絞り込み・並べ替えの折りたたみ（Ver.2.2.1） ----------
+// 一覧の操作欄（.controls：通常カード・PSA10・BOX・図鑑・ほしいカード）を、上部に固定した1行のボタンにまとめる。
+// - 初期は折りたたみ。ボタンで開閉。開いた欄はカード一覧の上に重ねて表示する（一覧の位置は動かない＝開閉でスクロール位置がずれない）
+// - 開いたまま下へスクロールすると自動で閉じる（検索文字の入力中・条件の選択直後は閉じない）
+// - 中身（各画面の検索・絞り込み・並べ替え）はそのまま。閉じても条件は変えず、ボタンに今の条件と件数を表示する
+const FOLD_LABEL_RE = /（[^）]*）|\([^)]*\)/g;
+const foldText = (s) => s.replace(FOLD_LABEL_RE, '').replace(/\s+/g, ' ').trim();
+function foldSummary(ctl) {
+  const parts = [];
+  const seg = ctl.querySelector('.seg');
+  const segOn = seg?.querySelector('button[aria-pressed="true"]');
+  if (segOn && segOn !== seg.querySelector('button')) parts.push(foldText(segOn.textContent));
+  for (const c of ctl.querySelectorAll('.chips button[aria-pressed="true"]')) parts.push(foldText(c.textContent));
+  for (const s of ctl.querySelectorAll('select')) if (s.selectedIndex > 0) parts.push(foldText(s.options[s.selectedIndex].textContent));
+  for (const i of ctl.querySelectorAll('input[type=search]')) if (i.value.trim()) parts.push(`「${i.value.trim()}」`);
+  const info = ctl.nextElementSibling?.classList.contains('resultinfo') ? ctl.nextElementSibling.textContent : '';
+  const n = info.match(/([\d,]+)\s*(種類|商品|件|枚)/);
+  return { cond: parts.length ? parts.join('・') : '条件なし', count: n ? `${n[1]} ${n[2]}` : '' };
+}
+function foldControls(ctl) {
+  if (ctl.querySelector(':scope > .cbar')) return;
+  const panel = document.createElement('div');
+  panel.className = 'cpanel';
+  panel.id = `cpanel-${Math.random().toString(36).slice(2, 8)}`;
+  while (ctl.firstChild) panel.appendChild(ctl.firstChild);
+  const bar = document.createElement('button');
+  bar.type = 'button';
+  bar.className = 'cbar';
+  bar.dataset.test = 'cbar';
+  bar.setAttribute('aria-controls', panel.id);
+  bar.innerHTML = '<span class="ctog">絞り込み・並べ替え<span class="chev" aria-hidden="true"></span></span><span class="csum" data-test="csum"></span><span class="ccount" data-test="ccount"></span>';
+  ctl.append(bar, panel);
+  ctl.classList.add('fold', 'folded');
+  bar.setAttribute('aria-expanded', 'false');
+  const upd = () => {
+    const { cond, count } = foldSummary(ctl);
+    bar.querySelector('.csum').textContent = cond;
+    bar.querySelector('.ccount').textContent = count;
+  };
+  bar.addEventListener('click', () => setFold(ctl, !ctl.classList.contains('folded')));
+  const touch = () => { foldState.lastUse = Date.now(); queueMicrotask(upd); };
+  for (const ev of ['input', 'change', 'click', 'focusin', 'pointerdown']) panel.addEventListener(ev, touch);
+  panel.addEventListener('focusout', () => setTimeout(() => { foldState.openY = window.scrollY; }, 400)); // キーボードを閉じたときの画面の戻りで閉じないように
+  const info = ctl.nextElementSibling;
+  if (info?.classList.contains('resultinfo')) new MutationObserver(upd).observe(info, { childList: true, characterData: true, subtree: true });
+  upd();
+}
+const foldState = { openY: 0, lastUse: 0 };
+function setFold(ctl, folded) {
+  ctl.classList.toggle('folded', folded);
+  ctl.querySelector(':scope > .cbar')?.setAttribute('aria-expanded', String(!folded));
+  if (!folded) { foldState.openY = window.scrollY; foldState.lastUse = Date.now(); }
+  else if (ctl.contains(document.activeElement) && document.activeElement !== ctl.querySelector(':scope > .cbar')) document.activeElement.blur();
+}
+// 上部に固定する位置＝ヘッダーの実際の高さ（ヘッダーは中身で 52px より高くなるため）
+{ const tb = document.getElementById('topbar'); if (tb && window.ResizeObserver) new ResizeObserver(() => document.documentElement.style.setProperty('--topbar-h', `${tb.offsetHeight}px`)).observe(tb); }
+// 画面を描き直すたびに（$main の中身が変わったら）操作欄を折りたたみ式にする
+new MutationObserver(() => { for (const c of $main.querySelectorAll('.controls:not(.fold)')) foldControls(c); }).observe($main, { childList: true });
+window.addEventListener('scroll', () => {
+  const ctl = $main.querySelector('.controls.fold:not(.folded)');
+  if (!ctl) return;
+  const y = window.scrollY;
+  if (y < foldState.openY) { foldState.openY = y; return; } // 上へ戻った分は基準を上げる
+  const a = document.activeElement;
+  const typing = ctl.contains(a) && a.matches('input[type=search], input[type=text]');
+  if (typing || Date.now() - foldState.lastUse < 800) return;
+  if (y - foldState.openY > 40) setFold(ctl, true);
+}, { passive: true });
 
 function routeTo(h) {
   // #/s/シリーズコード（all＝全シリーズ）。?r=レアリティ で、そのレアリティに絞り込んで開く
